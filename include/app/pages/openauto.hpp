@@ -40,6 +40,9 @@ class OpenAutoWorker : public QObject {
    private:
     void create_usb_workers();
     void create_io_service_workers();
+    void handleSuspendResume(bool before);
+    void waitForWlanAndRestart();
+    bool isWlanReady() const;
 
     libusb_context *usb_context;
     boost::asio::io_service io_service;
@@ -55,6 +58,9 @@ class OpenAutoWorker : public QObject {
     std::shared_ptr<aasdk::usb::ConnectedAccessoriesEnumerator> connected_accessories_enumerator;
     std::shared_ptr<openauto::App> app;
     std::vector<std::thread> thread_pool;
+    QTimer *resume_timer_ = nullptr;
+    int resume_attempts_ = 0;
+    bool resume_pending_ = false;
 };
 
 class OpenAutoFrame : public QWidget {

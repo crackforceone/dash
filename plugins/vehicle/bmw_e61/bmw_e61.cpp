@@ -34,7 +34,7 @@ bool bmw_e61::init(ICANBus* canbus){
         canbus->registerFrameHandler(0x130, [this](QByteArray payload){this->engineUpdate(payload);});
         canbus->registerFrameHandler(0x385, [this](QByteArray payload){this->tpmsUpdate(payload);});
         canbus->registerFrameHandler(0x354, [this](QByteArray payload){this->brakePedalUpdate(payload);});
-        canbus->registerFrameHandler(0x002, [this](QByteArray payload){this->steeringWheelUpdate(payload);});
+        canbus->registerFrameHandler(0x0C8, [this](QByteArray payload){this->steeringWheelUpdate(payload);});
 
         canbus->registerFrameHandler(0x1C2, [this](QByteArray payload){this->reversesensor(payload);});
         canbus->registerFrameHandler(0x1D6, [this](QByteArray payload){this->mflUpdate(payload);});
@@ -99,14 +99,14 @@ void bmw_e61::tpmsUpdate(QByteArray payload){
 
 void bmw_e61::reversesensor(QByteArray payload) {
     // Extract sensor values from payload bytes
-    uint8_t br_sensor = (uint8_t)payload.at(0);  // Back Right
-    uint8_t bmr_sensor = (uint8_t)payload.at(1); // Back Middle Right
-    uint8_t bml_sensor = (uint8_t)payload.at(2); // Back Middle Left
-    uint8_t bl_sensor = (uint8_t)payload.at(3);  // Back Left
-    uint8_t fr_sensor = (uint8_t)payload.at(4);  // Front Right
-    uint8_t fmr_sensor = (uint8_t)payload.at(5); // Front Middle Right
-    uint8_t fml_sensor = (uint8_t)payload.at(6); // Front Middle Left
-    uint8_t fl_sensor = (uint8_t)payload.at(7);  // Front Left
+    uint8_t bl_sensor  = (uint8_t)payload.at(0);  // Back Left
+    uint8_t bml_sensor = (uint8_t)payload.at(1);  // Back Middle Left
+    uint8_t bmr_sensor = (uint8_t)payload.at(2);  // Back Middle Right
+    uint8_t br_sensor  = (uint8_t)payload.at(3);  // Back Right
+    uint8_t fl_sensor  = (uint8_t)payload.at(4);  // Front Left
+    uint8_t fml_sensor = (uint8_t)payload.at(5);  // Front Middle Left
+    uint8_t fmr_sensor = (uint8_t)payload.at(6);  // Front Middle Right
+    uint8_t fr_sensor  = (uint8_t)payload.at(7);  // Front Right
 
     if(DEBUG) {
         DASH_LOG(info) << "Raw sensor values: "
@@ -125,7 +125,7 @@ void bmw_e61::reversesensor(QByteArray payload) {
         if (value >= 250) return 0;       // No detection/maximum distance
         else if (value >= 200) return 1;  // Far
         else if (value >= 150) return 2;  // Medium-Far
-        else if (value >= 100) return 3;  // Medium-Close 
+        else if (value >= 100) return 3;  // Medium-Close
         else return 4;                    // Close
     };
     auto mapRearSensorValue   = [](uint8_t value) -> uint8_t {
@@ -133,22 +133,21 @@ void bmw_e61::reversesensor(QByteArray payload) {
         else if (value >= 200) return 1;  // Far
         else if (value >= 150) return 2;  // Medium-Far
         else if (value >= 100) return 3;  // Medium-Close
-        else if (value >= 50) return 4;  
+        else if (value >= 50) return 4;
         else return 5;                    // Close
     };
-
 
     // Update vehicle sensors if vehicle pointer is valid
     if (this->vehicle) {
         // Map all values first
-        uint8_t fl_mapped = mapFrontSensorValue(fl_sensor);
+        uint8_t fl_mapped  = mapFrontSensorValue(fl_sensor);
         uint8_t fml_mapped = mapFrontSensorValue(fml_sensor);
         uint8_t fmr_mapped = mapFrontSensorValue(fmr_sensor);
-        uint8_t fr_mapped = mapFrontSensorValue(fr_sensor);
-        uint8_t bl_mapped = mapRearSensorValue(bl_sensor);
+        uint8_t fr_mapped  = mapFrontSensorValue(fr_sensor);
+        uint8_t bl_mapped  = mapRearSensorValue(bl_sensor);
         uint8_t bml_mapped = mapRearSensorValue(bml_sensor);
         uint8_t bmr_mapped = mapRearSensorValue(bmr_sensor);
-        uint8_t br_mapped = mapRearSensorValue(br_sensor);
+        uint8_t br_mapped  = mapRearSensorValue(br_sensor);
 
         if(DEBUG) {
             DASH_LOG(info) << "Mapped sensor values: "
@@ -191,7 +190,6 @@ void bmw_e61::reversesensor(QByteArray payload) {
         this->vehicle->sensor_text(Position::BACK_MIDDLE_LEFT, QString::number(bml_sensor));
         this->vehicle->sensor_text(Position::BACK_MIDDLE_RIGHT, QString::number(bmr_sensor));
         this->vehicle->sensor_text(Position::BACK_RIGHT, QString::number(br_sensor));
-
 
     }
 }
@@ -345,15 +343,23 @@ void bmw_e61::mflUpdate(QByteArray payload) {
 //002
 
 void bmw_e61::steeringWheelUpdate(QByteArray payload){
+    if (payload.size() < 2)
+        return;
+
     uint16_t rawAngle = payload.at(1);
     rawAngle = rawAngle<<8;
     rawAngle |= payload.at(0);
+
+    constexpr double countsPerDegree = 23.0;
     int degAngle = 0;
-    if(rawAngle>32767) degAngle = -((65535-rawAngle)/10);
-    else degAngle = rawAngle/10;
-    degAngle = degAngle/16.4;
+    if (rawAngle > 32767)
+        degAngle = static_cast<int>(-((65535.0 - rawAngle) / countsPerDegree));
+    else
+        degAngle = static_cast<int>(rawAngle / countsPerDegree);
+
     this->vehicle->wheel_steer(degAngle);
-    //E61_LOG(info)<<"raw: "<<rawAngle<<" deg "<<degAngle;
+    emit steeringAngleChanged(degAngle);
+    E61_LOG(info)<<"raw: "<<rawAngle<<" deg "<<degAngle;
 }
 
 //354

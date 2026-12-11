@@ -1,5 +1,8 @@
 #include "app/pages/openauto.hpp"
 
+#include <QNetworkInterface>
+#include <QAbstractSocket>
+
 #include "app/config.hpp"
 #include "app/widgets/progress.hpp"
 #include "app/window.hpp"
@@ -29,6 +32,12 @@ OpenAutoWorker::OpenAutoWorker(std::function<void(bool)> callback, bool night_mo
     AAHandler *aa_handler = arbiter.android_auto().handler;
     service_factory.setAndroidAutoInterface(aa_handler);
     aa_handler->setServiceFactory(&service_factory);
+
+    this->resume_timer_ = new QTimer(this);
+    this->resume_timer_->setInterval(500);
+    connect(this->resume_timer_, &QTimer::timeout, [this]() { this->waitForWlanAndRestart(); });
+
+    connect(&arbiter, &Arbiter::systemSuspending, this, &OpenAutoWorker::handleSuspendResume);
 }
 
 
@@ -61,6 +70,89 @@ void OpenAutoWorker::create_io_service_workers()
     this->thread_pool.emplace_back(worker);
     this->thread_pool.emplace_back(worker);
     this->thread_pool.emplace_back(worker);
+}
+
+void OpenAutoWorker::handleSuspendResume(bool before)
+{
+    if(before)
+    {
+        DASH_LOG(info) << "[OpenAutoWorker] System suspending: closing wireless listener.";
+        resume_pending_ = false;
+        resume_attempts_ = 0;
+        if(resume_timer_->isActive())
+        {
+            resume_timer_->stop();
+        }
+        this->app->prepareForSuspend();
+    }
+    else
+    {
+        DASH_LOG(info) << "[OpenAutoWorker] System resumed: waiting for PulseAudio and wlan0 before restarting wireless listener.";
+        resume_pending_ = true;
+        resume_attempts_ = 0;
+        // Delay wlan polling by 5s to allow PulseAudio's echo-cancel module to
+        // fully reinitialize its USB source before a new AA session can start.
+        // Without this delay there is a race where the phone reconnects before
+        // ec_out is ready, causing the microphone to silently fail.
+        QTimer::singleShot(5000, this, [this]() {
+            if(resume_pending_ && !resume_timer_->isActive())
+            {
+                resume_timer_->start();
+            }
+        });
+    }
+}
+
+bool OpenAutoWorker::isWlanReady() const
+{
+    QNetworkInterface iface = QNetworkInterface::interfaceFromName("wlan0");
+    if(!iface.isValid())
+    {
+        return false;
+    }
+
+    auto flags = iface.flags();
+    if(!(flags & QNetworkInterface::IsUp) || !(flags & QNetworkInterface::IsRunning))
+    {
+        return false;
+    }
+
+    const auto entries = iface.addressEntries();
+    for(const auto& entry : entries)
+    {
+        if(entry.ip().protocol() == QAbstractSocket::IPv4Protocol && !entry.ip().isLoopback())
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void OpenAutoWorker::waitForWlanAndRestart()
+{
+    if(!resume_pending_)
+    {
+        resume_timer_->stop();
+        return;
+    }
+
+    ++resume_attempts_;
+    if(this->isWlanReady())
+    {
+        DASH_LOG(info) << "[OpenAutoWorker] wlan0 is ready. Restarting wireless listener.";
+        resume_pending_ = false;
+        resume_timer_->stop();
+        this->app->restartWirelessAfterResume();
+        this->service_factory.autoconnectBluetooth();
+        return;
+    }
+
+    if(resume_attempts_ >= 60)
+    {
+        DASH_LOG(warning) << "[OpenAutoWorker] wlan0 still not ready after 30s, continuing to wait.";
+        resume_attempts_ = 0;
+    }
 }
 
 OpenAutoFrame::OpenAutoFrame(QWidget *parent) : QWidget(parent)

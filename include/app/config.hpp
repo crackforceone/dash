@@ -184,6 +184,14 @@ class Config : public QObject {
             this->settings.setValue(QString("Pages/Launcher/%1").arg(i), this->launcher_plugins[i]);
     }
 
+    inline double get_vehicle_tile_scale() { return this->vehicle_tile_scale; }
+    inline void set_vehicle_tile_scale(double scale)
+    {
+        this->vehicle_tile_scale = scale;
+        this->settings.setValue("Pages/Vehicle/tile_scale", this->vehicle_tile_scale);
+        emit vehicle_tile_scale_changed(this->vehicle_tile_scale);
+    }
+
     static Config *get_instance();
 
    private:
@@ -206,6 +214,7 @@ class Config : public QObject {
     bool cam_overlay;
     int cam_overlay_width;
     int cam_overlay_height;
+    double vehicle_tile_scale;
     bool show_aa_connected;
     QStringList launcher_plugins;
 
@@ -215,4 +224,5 @@ class Config : public QObject {
     void cam_overlay_changed(bool enabled);
     void vehicle_can_bus_changed(ICANBus::VehicleBusType state);
     void vehicle_interface_changed(QString interface);
+    void vehicle_tile_scale_changed(double scale);
 };

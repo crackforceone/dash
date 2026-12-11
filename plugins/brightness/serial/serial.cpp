@@ -7,18 +7,20 @@
 
 Serial::Serial()
 {
-    this->devicePath = "/dev/ttyACM0";
+    this->devicePath = "/dev/tty-brightness";
 }
 
 bool Serial::supported()
 {
     QFileInfo deviceInfo(this->devicePath);
-    
-    // Check if device exists and is writable
+
+    // Check if device exists and is writable. Relies on the stable udev
+    // symlink (/dev/tty-brightness) rather than /dev/ttyACM0, since that
+    // path is ambiguous between the heater and brightness devices.
     if (deviceInfo.exists() && deviceInfo.isWritable()) {
         return true;
     }
-    
+
     return false;
 }
 

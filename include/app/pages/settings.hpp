@@ -59,9 +59,12 @@ class LayoutSettingsTab : public QWidget {
     QWidget *quick_view_row_widget();
     QWidget *scale_row_widget();
     QWidget *scale_widget();
+    QWidget *vehicle_tile_scale_row_widget();
+    QWidget *vehicle_tile_scale_widget();
 
     Arbiter &arbiter;
     Config *config;
+    QMap<Page *, QCheckBox *> page_checks;
 };
 
 class BluetoothSettingsTab : public QWidget {

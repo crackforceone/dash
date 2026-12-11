@@ -2,6 +2,8 @@
 #include <iostream>
 #include <stdlib.h>
 #include <QByteArray>
+#include <QElapsedTimer>
+#include <QThread>
 #include <boost/log/trivial.hpp>
 
 
@@ -39,6 +41,9 @@ class bmw_e61 : public QObject, VehiclePlugin
         ~bmw_e61();
         bool init(ICANBus* canbus) override;
         QList<QWidget *> widgets() override;
+
+    signals:
+        void steeringAngleChanged(int degree);
 
     private:
 

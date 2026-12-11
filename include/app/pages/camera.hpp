@@ -105,7 +105,11 @@ class CameraPage : public QWidget, public Page {
 
     void init() override;
 
+   private slots:
+    void setSteeringAngle(int degree);
+
    private:
+    void updateOverlaySvgForSteering(int degree);
     void get_plugins();
     void load_plugin();
     QWidget *dialog_body();
@@ -206,6 +210,9 @@ class CameraPage : public QWidget, public Page {
     int local_index;
 
     bool connected = false;
+    int steering_angle_ = 0;
+    int last_overlay_angle_ = 100000;
+    bool overlay_update_scheduled_ = false;
 
     void init_gstreamer_pipeline(std::string vidLaunchStr_, bool sync = false);
     void disconnect_stream();
@@ -216,6 +223,8 @@ class CameraPage : public QWidget, public Page {
 
     QGst::ElementPtr videoSink_;
     QQuickWidget *videoWidget_;
+    GstElement *overlayElement_ = nullptr;  // static background overlay (never updated)
+    GstElement *guideElement_ = nullptr;    // dynamic guide-lines overlay (updated per angle)
     GstElement *vidPipeline_;
     GstAppSrc *vidSrc_;
     QWidget *videoContainer_;

@@ -18,6 +18,8 @@
 /////////////////////////
 
 
+#include <cmath>
+
 #include <QPalette>
 #include <QSerialPortInfo>
 
@@ -151,6 +153,10 @@ void CameraPage::init()
         QFile::remove("/tmp/dash_camera_overlay.svg");
     }
     QFile::copy(":/camera_overlay.svg", "/tmp/dash_camera_overlay.svg");
+    QFile::setPermissions(
+        "/tmp/dash_camera_overlay.svg",
+        QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther);
+    this->updateOverlaySvgForSteering(0);
 
     // Load initial plugin
     this->load_plugin();
@@ -166,6 +172,15 @@ void CameraPage::showEvent(QShowEvent *event)
 
 void CameraPage::init_gstreamer_pipeline(std::string desc, bool sync)
 {
+    if (this->overlayElement_ != nullptr) {
+        gst_object_unref(this->overlayElement_);
+        this->overlayElement_ = nullptr;
+    }
+    if (this->guideElement_ != nullptr) {
+        gst_object_unref(this->guideElement_);
+        this->guideElement_ = nullptr;
+    }
+
     videoWidget_ = new QQuickWidget(videoContainer_);
     videoWidget_->setClearColor(QColor(18, 18, 18));
     videoWidget_->rootContext()->setContextProperty(QLatin1String("videoSurface"), surface_);
@@ -180,10 +195,14 @@ void CameraPage::init_gstreamer_pipeline(std::string desc, bool sync)
         double x = (1 - width) / 2.0;
         double y = (1 - height);
         pipeline = pipeline +
-                   " ! videoconvert ! rsvgoverlay location=/tmp/dash_camera_overlay.svg width-relative=" + std::to_string(width) + " height-relative=" + std::to_string(height) + " x-relative=" + std::to_string(x) + " y-relative=" + std::to_string(y);
+                   // Static background overlay — loaded from file once, never updated
+                   " ! rsvgoverlay name=staticoverlay location=/tmp/dash_camera_overlay.svg width-relative=" + std::to_string(width) + " height-relative=" + std::to_string(height) + " x-relative=" + std::to_string(x) + " y-relative=" + std::to_string(y) +
+                   // Dynamic guide-lines overlay — receives small SVG on each steering update
+                   " ! rsvgoverlay name=guidelines width-relative=" + std::to_string(width) + " height-relative=" + std::to_string(height) + " x-relative=" + std::to_string(x) + " y-relative=" + std::to_string(y);
     }
     pipeline = pipeline +
-                " ! capsfilter caps=video/x-raw name=mycapsfilter";
+                //" ! capsfilter caps=video/x-raw name=mycapsfilter";
+                " ! capsfilter  name=mycapsfilter";
 
     
     // Get plane ID from DRM
@@ -203,19 +222,42 @@ void CameraPage::init_gstreamer_pipeline(std::string desc, bool sync)
     }            
     
     GstElement* kmssink = gst_element_factory_make("kmssink", "kmssink");
+    if (!kmssink) {
+        DASH_LOG(error) << "[CameraPage] Failed to create kmssink element";
+        return;
+    }
     g_object_set(G_OBJECT(kmssink), "plane-id", planeId, nullptr);
     g_object_set(G_OBJECT(kmssink), "bus-id", "display-subsystem", nullptr);
     g_object_set(G_OBJECT(kmssink), "skip-vsync", true , nullptr);
 
     DASH_LOG(info) << "[CameraPage] Created GStreamer Pipeline of `" << pipeline << "`";
     vidPipeline_ = gst_parse_launch(pipeline.c_str(), &error);
+    if (!vidPipeline_) {
+        DASH_LOG(error) << "[CameraPage] gst_parse_launch failed: "
+                        << (error ? error->message : "unknown error");
+        if (error) g_error_free(error);
+        gst_object_unref(kmssink);
+        return;
+    }
     GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(vidPipeline_));
     gst_bus_add_watch(bus, (GstBusFunc)&CameraPage::busCallback, this);
     gst_object_unref(bus);
 
+    if (this->config->get_cam_overlay()) {
+        this->guideElement_ = gst_bin_get_by_name(GST_BIN(vidPipeline_), "guidelines");
+        if (!this->guideElement_)
+            DASH_LOG(warning) << "[CameraPage] guidelines element not found; dynamic guide lines disabled";
+    }
+
     GstElement* capsFilter = gst_bin_get_by_name(GST_BIN(vidPipeline_), "mycapsfilter");
+    if (!capsFilter) {
+        DASH_LOG(error) << "[CameraPage] mycapsfilter element not found in pipeline";
+        gst_object_unref(kmssink);
+        return;
+    }
     gst_bin_add(GST_BIN(vidPipeline_), kmssink);
     gst_element_link(capsFilter, kmssink);
+    gst_object_unref(capsFilter);
 }
 
 QWidget *CameraPage::connect_widget()
@@ -496,6 +538,211 @@ void CameraPage::connect_cam()
         this->connect_local_stream();
 }
 
+void CameraPage::setSteeringAngle(int degree)
+{
+    // Steering updates may originate from CAN callbacks; ensure overlay work stays on CameraPage thread.
+    if (QThread::currentThread() != this->thread()) {
+        QMetaObject::invokeMethod(this, "setSteeringAngle", Qt::QueuedConnection, Q_ARG(int, degree));
+        return;
+    }
+
+    this->steering_angle_ = degree;
+
+    // High CAN traffic can flood the overlay path; coalesce to ~20 FPS.
+    if (this->overlay_update_scheduled_)
+        return;
+
+    this->overlay_update_scheduled_ = true;
+    QTimer::singleShot(100, this, [this]() {
+        this->overlay_update_scheduled_ = false;
+        this->updateOverlaySvgForSteering(this->steering_angle_);
+    });
+}
+
+void CameraPage::updateOverlaySvgForSteering(int degree)
+{
+    if (!this->config || !this->config->get_cam_overlay())
+        return;
+
+    // Avoid touching overlay internals when the pipeline is not running.
+    if (vidPipeline_ == nullptr)
+        return;
+
+    const int clamped = std::max(-540, std::min(540, degree));
+    if (std::abs(clamped - this->last_overlay_angle_) < 5)
+        return;
+
+    this->last_overlay_angle_ = clamped;
+
+    // ── Projection parameters – calibrated to match the static SVG guide lines ──
+    // SVG canvas: 853.33 × 640 px.  v increases downward; u increases rightward.
+    // Simplified ground-plane perspective:
+    //   u(X,Y) = U0 + FX * X / Y        (lateral)
+    //   v(Y)   = V_H + K  / Y           (depth; V_H is the horizon row)
+    // Calibration was derived by fitting to the three distance-band positions in
+    // camera_overlay.svg (green ≈ 1.5 m, yellow ≈ 1.0 m, red ≈ 0.88 m).
+    static const double U0  = 426.67;  // SVG centre-x (px)
+    static const double V_H = 200.0;   // horizon row  (px from top)
+    static const double K   = 382.5;   // px·m  – vertical scale factor
+    static const double FX  = 380.0;   // px    – lateral scale factor
+
+    // ── Vehicle / steering parameters ────────────────────────────────────────────
+    static const double L       = 2.89;  // wheelbase (m) – BMW E61
+    static const double HW      = 0.9;   // guide half-width (m, includes mirror margin)
+    static const double S_RATIO = 15.0;  // steering-wheel : road-wheel ratio
+
+    // Road wheel angle (rad); negate because positive steering-wheel angle = left turn
+    // in this CAN source but we want positive delta = right turn for Ackermann geometry.
+    const double delta = -clamped * M_PI / 180.0 / S_RATIO;
+
+    // Rear-axle turning radius (m); very large value represents straight-ahead
+    const double R = (std::abs(delta) < 0.001) ? 1.0e9 : L / std::tan(delta);
+
+    // ── Arc geometry ─────────────────────────────────────────────────────────────
+    // A guide line at lateral offset d from the vehicle centre follows a circle of
+    // radius r = R − d around the ICR at (R, 0).
+    //
+    //   r ≥ 0 → CW  sweep: xw = R − r·cosθ,   yw = r·sinθ
+    //   r < 0 → CCW sweep: xw = R + |r|·cosθ,  yw = |r|·sinθ
+    //
+    // θ is capped at π/2 so the arc never "comes back" toward the camera.
+    auto worldPoint = [&](double arc_len, double d, double &xw, double &yw) -> bool {
+        if (std::abs(R) > 500.0) {            // essentially straight
+            xw = d;
+            yw = arc_len;
+            return yw > 0.05;
+        }
+        const double r     = R - d;
+        const double abs_r = std::abs(r);
+        if (abs_r < 0.01) return false;
+        const double theta = arc_len / abs_r;
+        if (theta > M_PI / 2.0) return false;   // keep arc in the backward half-plane
+        if (r >= 0.0) {
+            xw = R - r * std::cos(theta);
+            yw = r * std::sin(theta);
+        } else {
+            xw = R + abs_r * std::cos(theta);
+            yw = abs_r * std::sin(theta);
+        }
+        return yw > 0.05;
+    };
+
+    // Project a world ground-plane point to SVG coordinates.
+    // Returns false when the projected point falls outside the drawable area.
+    struct SvgPt { double u, v; };
+    auto project = [&](double xw, double yw, SvgPt &out) -> bool {
+        if (yw < 0.05) return false;
+        out.u = U0 + FX * xw / yw;
+        out.v = V_H + K  / yw;
+        return (out.v >= -5.0 && out.v <= 650.0 &&
+                out.u >= -400.0 && out.u <= 1250.0);
+    };
+
+    // Build an SVG polyline "d" string for the guide line at lateral offset d.
+    auto makeLinePath = [&](double d) -> QString {
+        const int    N       = 60;
+        const double MAX_ARC = 3.2;  // metres of arc to draw
+        QString path;
+        bool first = true;
+        for (int i = 1; i <= N; ++i) {
+            double xw = 0.0, yw = 0.0;
+            if (!worldPoint(i * MAX_ARC / N, d, xw, yw)) { first = true; continue; }
+            SvgPt p;
+            if (!project(xw, yw, p))                       { first = true; continue; }
+            path += (first ? "M " : "L ");
+            path += QString("%1,%2 ").arg(p.u, 0, 'f', 1).arg(p.v, 0, 'f', 1);
+            first = false;
+        }
+        return path;
+    };
+
+    // Build an SVG path string for a distance-marker bar at arc length dist_m.
+    auto makeMarker = [&](double dist_m) -> QString {
+        double xl = 0, yl = 0, xr = 0, yr = 0;
+        if (!worldPoint(dist_m, -HW, xl, yl)) return {};
+        if (!worldPoint(dist_m,  HW, xr, yr)) return {};
+        SvgPt pl, pr;
+        if (!project(xl, yl, pl)) return {};
+        if (!project(xr, yr, pr)) return {};
+        return QString("M %1,%2 L %3,%4")
+            .arg(pl.u, 0, 'f', 1).arg(pl.v, 0, 'f', 1)
+            .arg(pr.u, 0, 'f', 1).arg(pr.v, 0, 'f', 1);
+    };
+
+    // Emit one SVG <path> with a thin black outline for contrast on any background.
+    auto svgPath = [](const QString &d, const QString &stroke, double w) -> QString {
+        if (d.isEmpty()) return {};
+        return QString(
+            "<path d=\"%1\" fill=\"none\" stroke=\"black\""
+            " stroke-width=\"%2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+            "<path d=\"%1\" fill=\"none\" stroke=\"%3\""
+            " stroke-width=\"%4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+            .arg(d)
+            .arg(w + 3.0, 0, 'f', 1)
+            .arg(stroke)
+            .arg(w,       0, 'f', 1);
+    };
+
+    // ── Assemble dynamic guide-line group ─────────────────────────────────────────
+    // Distance markers drawn first so arc lines render on top of them.
+    QString guideGroup = "<g id=\"reverse_guide\">";
+    guideGroup += svgPath(makeMarker(3.0),   "#00cc00", 4.0);  // green  – far  (~3 m)
+    guideGroup += svgPath(makeMarker(1.5),   "#ffff00", 4.0);  // yellow – mid  (~1.5 m)
+    guideGroup += svgPath(makeMarker(0.75),  "#ff3333", 4.0);  // red    – near (~0.75 m)
+    guideGroup += svgPath(makeLinePath(-HW), "#ffffff", 4.0);  // left arc line
+    guideGroup += svgPath(makeLinePath( HW), "#ffffff", 4.0);  // right arc line
+    guideGroup += "</g>";
+
+    // ── Angle label (original) ────────────────────────────────────────────────────
+    const QString angleLabel = QString::number(clamped) + QChar(0x00B0);
+    const QString overlayText = QString(
+                                    "<text x=\"426.66666\" y=\"612\" "
+                                    "text-anchor=\"middle\" "
+                                    "font-family=\"Arial\" "
+                                    "font-size=\"42\" "
+                                    "font-weight=\"700\" "
+                                    "fill=\"white\" "
+                                    "stroke=\"black\" "
+                                    "stroke-width=\"3\" "
+                                    "paint-order=\"stroke\" "
+                                    "dominant-baseline=\"middle\">%1</text>")
+                                    .arg(angleLabel.toHtmlEscaped());
+
+    // ── Build guide-only SVG (does NOT embed the static base SVG) ─────────────────
+    // The static chevrons are handled by the separate 'staticoverlay' rsvgoverlay
+    // element in the pipeline. The 'guidelines' element receives only this small
+    // (~2 KB) SVG, reducing per-update parse time and lock-hold duration.
+    const QString guideSvg =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<svg version=\"1.1\" width=\"853.33331\" height=\"640\" "
+             "viewBox=\"0 0 853.33331 640\" "
+             "xmlns=\"http://www.w3.org/2000/svg\">"
+        + guideGroup + overlayText +
+        "</svg>";
+
+    if (this->guideElement_ != nullptr) {
+        QByteArray svgData = guideSvg.toUtf8();
+        g_object_set(G_OBJECT(this->guideElement_), "data", svgData.constData(), nullptr);
+        return;
+    }
+
+    // Fallback when guide element is not ready yet.
+    QFile overlay("/tmp/dash_guide_overlay.svg");
+    if (overlay.exists())
+        overlay.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther);
+
+    if (!overlay.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        overlay.remove();
+        if (!overlay.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            DASH_LOG(info) << "[CameraPage] Failed to write fallback guide overlay";
+            return;
+        }
+    }
+
+    overlay.write(guideSvg.toUtf8());
+    overlay.close();
+}
+
 QWidget *CameraPage::local_cam_selector()
 {
     QWidget *widget = new QWidget(this);
@@ -569,6 +816,7 @@ void CameraPage::populate_local_cams()
     for (auto const &cam : cameras) {
         QString pretty_name = cam.description() + " at " + cam.deviceName();
         if (cam.description() == "AFN_CAP: AFN_CAP"){
+        //if (cam.description() == "UGREEN Camera: UGREEN Camera"){
             this->local_cams.append(QPair<QString, QString>(pretty_name, cam.deviceName())); 
             this->config->set_cam_local_device(cam.deviceName()); 
         }
@@ -655,8 +903,14 @@ void CameraPage::connect_network_stream()
     }
 
     GstElement *capsFilter = gst_bin_get_by_name(GST_BIN(vidPipeline_), "mycapsfilter");
-    GstPad *convertPad = gst_element_get_static_pad(capsFilter, "sink");
-    gst_pad_add_probe(convertPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, &CameraPage::convertProbe, this, nullptr);
+    if (capsFilter) {
+        GstPad *convertPad = gst_element_get_static_pad(capsFilter, "sink");
+        if (convertPad) {
+            gst_pad_add_probe(convertPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, &CameraPage::convertProbe, this, nullptr);
+            gst_object_unref(convertPad);
+        }
+        gst_object_unref(capsFilter);
+    }
     gst_element_set_state(vidPipeline_, GST_STATE_PLAYING);
 }
 
@@ -683,11 +937,27 @@ GstPadProbeReturn CameraPage::convertProbe(GstPad *pad, GstPadProbeInfo *info, v
 void CameraPage::disconnect_stream()
 {
     DASH_LOG(info) << "[CameraPage] Disconnecting camera and destroying gstreamer pipeline";
+    this->overlay_update_scheduled_ = false;
+
+    if (vidPipeline_ == nullptr) {
+        this->connected = false;
+        return;
+    }
+
     //GstElement *capsFilter = gst_bin_get_by_name(GST_BIN(vidPipeline_), "mycapsfilter");
     //GstPad *convertPad = gst_element_get_static_pad(capsFilter, "sink");
     //gst_pad_add_probe(convertPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, &CameraPage::convertProbe, this, nullptr);
     gst_element_set_state(vidPipeline_, GST_STATE_NULL);
     g_object_unref(vidPipeline_);
+    vidPipeline_ = nullptr;
+    if (this->overlayElement_ != nullptr) {
+        gst_object_unref(this->overlayElement_);
+        this->overlayElement_ = nullptr;
+    }
+    if (this->guideElement_ != nullptr) {
+        gst_object_unref(this->guideElement_);
+        this->guideElement_ = nullptr;
+    }
     if (this->config->get_cam_autoconnect()) {
         qDebug() << "Camera disconnected. Auto reconnect in" << this->config->get_cam_autoconnect_time_secs() << "seconds";
         this->reconnect_message = this->status->text() + " - reconnecting in %1 ";
@@ -731,16 +1001,16 @@ void CameraPage::connect_local_stream()
 
     DASH_LOG(info) << "[CameraPage] Creating GStreamer pipeline with " << this->config->get_cam_local_device().toStdString();
     std::string pipeline = "v4l2src device=" + this->config->get_cam_local_device().toStdString() +
-                           " ! capsfilter caps=\"video/x-raw,width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height()) + ";image/jpeg,width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height()) + "\"" +
-                           " ! mppjpegdec ! mpph264enc ! h264parse ! mppvideodec format=BGRA";
-    //" ! rsvgoverlay location=/tmp/dash_camera_overlay.svg" +
-    //" ! capsfilter  name=mycapsfilter";
+                            " ! capsfilter caps=\"video/x-raw,width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height()) + ";image/jpeg,width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height()) + "\"" +
+                            " ! mppjpegdec ! mpph264enc ! h264parse ! mppvideodec format=BGRA";
+                            //" ! rsvgoverlay location=/tmp/dash_camera_overlay.svg" +    
+                            //" ! capsfilter  name=mycapsfilter";
     //" ! kmssink plane-id=79 skip-vsync=true" +
     //" render-rectangle=\"<" +
-    // std::to_string(x) + ", " +
-    // std::to_string(y) + ", " +
-    // std::to_string(width) + ", " +
-    // std::to_string(height) + ">\"";
+     //std::to_string(x) + ", " +
+     //std::to_string(y) + ", " +
+     //std::to_string(width) + ", " +
+     //std::to_string(height) + ">\"";
     init_gstreamer_pipeline(pipeline);
     //emit the connected signal before we resize anything, so that videoContainer has had time to resize to the proper dimensions
     emit connected_local();
@@ -761,11 +1031,14 @@ void CameraPage::connect_local_stream()
     //GstPad *convertPad = gst_element_get_static_pad(capsFilter, "sink");
     //gst_pad_add_probe(convertPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, &CameraPage::convertProbe, this, nullptr);
     GstElement* kmssink = gst_bin_get_by_name(GST_BIN(vidPipeline_), "kmssink");
-    gst_video_overlay_set_render_rectangle(GST_VIDEO_OVERLAY(kmssink),
-        x,
-        y,
-        width,
-        height);
+    if (kmssink) {
+        gst_video_overlay_set_render_rectangle(GST_VIDEO_OVERLAY(kmssink),
+            x,
+            y,
+            width,
+            height);
+        gst_object_unref(kmssink);
+    }
     gst_element_set_state(vidPipeline_, GST_STATE_PLAYING);
 }
 
@@ -907,7 +1180,6 @@ Gauge::Gauge(units_t units, QFont value_font, QFont unit_font, Gauge::Orientatio
         }
     });
 
-    connect(config, &Config::si_units_changed, [this, units, unit_label](bool si) {
         this->si = si;
         unit_label->setText(this->si ? units.second : units.first);
         value_label->setText(this->null_value());
@@ -1109,12 +1381,17 @@ void CameraPage::load_plugin()
     if (this->active_plugin->isLoaded())
         this->active_plugin->unload();
 
+    this->steering_angle_ = 0;
+
     QString key = this->plugin_selector->get_current();
     if (!key.isNull()) {
         this->active_plugin->setFileName(this->plugins[key].absoluteFilePath());
 
-        if (VehiclePlugin *plugin = qobject_cast<VehiclePlugin *>(this->active_plugin->instance())) {
+        QObject *plugin_instance = this->active_plugin->instance();
+        if (VehiclePlugin *plugin = qobject_cast<VehiclePlugin *>(plugin_instance)) {
             plugin->dashize(&this->arbiter);
+
+            QObject::connect(plugin_instance, SIGNAL(steeringAngleChanged(int)), this, SLOT(setSteeringAngle(int)), Qt::QueuedConnection);
             
             // Initialize plugin with appropriate CAN bus
             switch(config->get_vehicle_can_bus()) {
