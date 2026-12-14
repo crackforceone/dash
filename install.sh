@@ -133,7 +133,7 @@ installArgs="-DCMAKE_BUILD_TYPE=${BUILD_TYPE} $installArgs"
 dependencies=(
 "alsa-utils"
 "cmake"
-"libboost-all-dev"
+"${BOOST_DEV_PKG:-libboost-all-dev}"   # Ubuntu 26.04: libboost1.83-all-dev (1.87+ removed io_service, 1.89 boost_system)
 "libusb-1.0-0-dev"
 "libssl-dev"
 "libprotobuf-dev"
