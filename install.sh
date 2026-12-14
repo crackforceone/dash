@@ -149,7 +149,6 @@ dependencies=(
 "pulseaudio"
 "pulseaudio-module-bluetooth"
 "librtaudio-dev"
-"librtaudio6"
 "libkf5bluezqt-dev"
 "libtag1-dev"
 "qml-module-qtquick2"
