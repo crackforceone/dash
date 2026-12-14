@@ -84,8 +84,7 @@ if [ $# -gt 0 ]; then
   ofono=false
     while [ "$1" != "" ]; do
         case $1 in
-            --deps )           shift
-                                    deps=true
+            --deps )           deps=true
                                     ;;
             --aasdk )           aasdk=true
                                     ;;
@@ -336,15 +335,8 @@ if [ $ofono = false ]
     fi
     echo "Enabling Ofono in Pulse config $paDefault"
     sudo sed -i 's/load-module module-bluetooth-discover$/load-module module-bluetooth-discover headset=ofono/g' $paDefault
-    sudo tee -a $paDefault <<'EOT'
-
-### Echo cancel and noise reduction
-.ifexists module-echo-cancel.so
-load-module module-echo-cancel aec_method=webrtc source_name=ec_out sink_name=ec_ref
-set-default-source ec_out
-set-default-sink ec_ref
-.endif
-EOT
+    # No echo cancelling or default devices here: the XVF3800 cancels echo on the chip, and
+    # ~/.config/pulse/dash-audio.sh builds dash_out/dash_mic and sets the defaults (audio-setup.md).
 fi
 
 ###############################  bluez  #########################
