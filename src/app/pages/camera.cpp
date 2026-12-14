@@ -183,7 +183,6 @@ void CameraPage::init_gstreamer_pipeline(std::string desc, bool sync)
 
     videoWidget_ = new QQuickWidget(videoContainer_);
     videoWidget_->setClearColor(QColor(18, 18, 18));
-    videoWidget_->rootContext()->setContextProperty(QLatin1String("videoSurface"), surface_);
     videoWidget_->setResizeMode(QQuickWidget::SizeRootObjectToView);
 
     GError *error = nullptr;

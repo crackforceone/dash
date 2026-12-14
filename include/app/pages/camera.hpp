@@ -16,18 +16,6 @@
 #include <gst/app/gstappsrc.h>
 #include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
-#include <QGlib/Error>
-#include <QGlib/Connect>
-#include <QGst/Init>
-#include <QGst/Bus>
-#include <QGst/Pipeline>
-#include <QGst/Parse>
-#include <QGst/Message>
-#include <QGst/Utils/ApplicationSink>
-#include <QGst/Utils/ApplicationSource>
-#include <QGst/Ui/VideoWidget>
-#include <QGst/ElementFactory>
-#include <QGst/Quick/VideoSurface>
 #include <QtQml/QQmlContext>
 #include <QtQuickWidgets/QQuickWidget>
 
@@ -221,14 +209,12 @@ class CameraPage : public QWidget, public Page {
     static gboolean busCallback(GstBus *, GstMessage *message, gpointer *);
     void showEvent(QShowEvent *event);
 
-    QGst::ElementPtr videoSink_;
     QQuickWidget *videoWidget_;
     GstElement *overlayElement_ = nullptr;  // static background overlay (never updated)
     GstElement *guideElement_ = nullptr;    // dynamic guide-lines overlay (updated per angle)
     GstElement *vidPipeline_;
     GstAppSrc *vidSrc_;
     QWidget *videoContainer_;
-    QGst::Quick::VideoSurface *surface_;
 
    signals:
     void connected_network();

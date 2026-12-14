@@ -2,12 +2,15 @@
 #include <QStringList>
 #include <QWindow>
 
+#include <gst/gst.h>
+
 #include "app/window.hpp"
 #include "app/action.hpp"
 
 int main(int argc, char *argv[])
 {
     QApplication dash(argc, argv);
+    gst_init(nullptr, nullptr);
 
     dash.setOrganizationName("openDsh");
     dash.setApplicationName("dash");

@@ -86,13 +86,8 @@ void CCCPage::init_gstreamer_pipeline(std::string desc, bool sync)
     videoWidget_ = new QQuickWidget(videoContainer_);
     videoWidget_->setClearColor(QColor(18, 18, 18));
 
-    //surface_ = new QGst::Quick::VideoSurface;
-    //videoWidget_->rootContext()->setContextProperty(QLatin1String("videoSurface"), surface_);
-    //videoWidget_->setSource(QUrl("qrc:/camera_video.qml"));
     videoWidget_->setResizeMode(QQuickWidget::SizeRootObjectToView);
     
-
-    //videoSink_ = surface_->videoSink();
 
     GError *error = nullptr;
     std::string pipeline = desc;
@@ -102,11 +97,6 @@ void CCCPage::init_gstreamer_pipeline(std::string desc, bool sync)
     gst_bus_add_watch(bus, (GstBusFunc)&CCCPage::busCallback, this);
     gst_object_unref(bus);
 
-    //GstElement *sink = QGlib::RefPointer<QGst::Element>(videoSink_);
-    //g_object_set(sink, "force-aspect-ratio", false, nullptr);
-    //g_object_set(sink, "sync", sync, nullptr);
-
-    //g_object_set(sink, "async", false, nullptr);
 
     //GstElement *capsFilter = gst_bin_get_by_name(GST_BIN(vidPipeline_), "mycapsfilter");
     //gst_bin_add(GST_BIN(vidPipeline_), GST_ELEMENT(sink));

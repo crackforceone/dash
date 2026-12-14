@@ -2,9 +2,7 @@
 
 #repo addresses
 aasdkRepo="https://github.com/OpenDsh/aasdk"
-gstreamerRepo="https://github.com/crackforceone/qt-gstreamer"
 openautoRepo="https://github.com/crackforceone/openauto"
-h264bitstreamRepo="https://github.com/aizvorski/h264bitstream"
 pulseaudioRepo="https://gitlab.freedesktop.org/pulseaudio/pulseaudio.git"
 
 #Help text
@@ -13,10 +11,8 @@ display_help() {
     echo "   --deps           install all dependencies"
     echo "   --aasdk          install and build aasdk"
     echo "   --openauto       install and build openauto "
-    echo "   --gstreamer      install and build gstreamer "
     echo "   --dash           install and build dash "
-    echo "   --h264bitstream  install and build h264bitstream"
-    echo "   --pulseaudio     install and build pulseaudio to fix raspberry pi bluetooth HFP"
+    echo "   --pulseaudio     build PulseAudio 17.0 into /opt/pulseaudio-17 (wideband mSBC calls via oFono)"
     echo "   --bluez          install and build bluez to fix raspberry pi bluetooth outbound connection"
     echo "   --ofono          install and configure ofono to allow bluetooth HFP"
     echo "   --debug          create a debug build "
@@ -81,10 +77,8 @@ if [ $# -gt 0 ]; then
   #initialize all arguments to false before looping to find which are available
   deps=false
   aasdk=false
-  gstreamer=false
   openauto=false
   dash=false
-  h264bitstream=false
   pulseaudio=false
   bluez=false
   ofono=false
@@ -95,13 +89,9 @@ if [ $# -gt 0 ]; then
                                     ;;
             --aasdk )           aasdk=true
                                     ;;
-            --gstreamer )       gstreamer=false
-                                    ;;
             --openauto )       openauto=true
                                     ;;
             --dash )           dash=true
-                                    ;;
-            --h264bitstream )  h264bitstream=true
                                     ;;
             --pulseaudio )     pulseaudio=true
                                     ;;
@@ -123,10 +113,8 @@ else
     echo -e Full install running'\n'
     deps=true
     aasdk=true
-    gstreamer=true
     openauto=true
     dash=true
-    h264bitstream=true
     pulseaudio=false
     bluez=false
     ofono=false
@@ -175,6 +163,7 @@ dependencies=(
 "libgstreamer-plugins-base1.0-dev"
 "qtdeclarative5-dev"
 "libgstreamer-plugins-bad1.0-dev"
+"libdrm-dev"
 "libunwind-dev"
 "qml-module-qtmultimedia"
 "libqt5serialbus5-dev"
@@ -226,28 +215,104 @@ if [ $pulseaudio = false ]
   then
     echo -e skipping pulseaudio '\n'
   else
+    # PulseAudio 17.0 supports wideband (mSBC, 16 kHz) Bluetooth calls through oFono.
+    # Do not use 16.x: its module-combine-sink aborts PulseAudio (fixed in 16.99.1/17.0).
+    # It is installed into its own prefix so the distribution's pulseaudio.service and udev
+    # rules are not overwritten. A systemd user drop-in (pa17.conf) switches to it.
+    paVersion="v17.0"
+    paPrefix="/opt/pulseaudio-17"
+    paLibDir="$paPrefix/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+
     #change to project root
     cd $script_path
-    
-    echo Preparing to compile and install pulseaudio
+
+    echo Preparing to compile and install PulseAudio $paVersion
     echo Grabbing pulseaudio deps
     sudo sed -i 's/#deb-src/deb-src/g' /etc/apt/sources.list
     sudo apt-get update -y
+    paBuildDeps="ninja-build"
+    # PulseAudio 17 needs meson >= 0.50; keep a meson that is already installed (e.g. from pip)
+    if ! command -v meson > /dev/null; then
+      paBuildDeps="$paBuildDeps meson"
+    fi
+    if ! sudo apt-get build-dep -y pulseaudio || ! sudo apt-get install -y $paBuildDeps; then
+      echo Failed to install PulseAudio build dependencies, check logs above
+      exit 1
+    fi
+
     git clone $pulseaudioRepo
-    sudo apt-get install -y autopoint
+    if [[ $? -ne 0 ]]; then
+      if [[ -d pulseaudio ]]; then
+        echo pulseaudio already cloned, fetching tags
+        git -C pulseaudio fetch --tags
+      else
+        echo pulseaudio clone error
+        exit 1
+      fi
+    fi
     cd pulseaudio
-    git checkout tags/v12.99.3
-    echo Applying imtu patch
-    sed -i 's/*imtu = 48;/*imtu = 60;/g' src/modules/bluetooth/backend-native.c
-    sed -i 's/*imtu = 48;/*imtu = 60;/g' src/modules/bluetooth/backend-ofono.c
-    sudo apt-get build-dep -y pulseaudio
-    ./bootstrap.sh
-    make -j$(nproc)
-    sudo make install
+    git checkout $paVersion
+    if [[ $? -ne 0 ]]; then
+      echo Unable to check out PulseAudio $paVersion
+      exit 1
+    fi
+
+    # No imtu patch: PulseAudio 15+ handles the SCO packet size itself.
+    mesonArgs="--prefix=$paPrefix \
+      -Dbluez5=enabled -Dbluez5-ofono-headset=true -Dbluez5-native-headset=true -Dbluez5-gstreamer=disabled \
+      -Dtests=false -Ddoxygen=false -Dman=false -Dgsettings=disabled \
+      -Dsystemduserunitdir=$paPrefix/lib/systemd/user -Dudevrulesdir=$paPrefix/lib/udev/rules.d \
+      -Dbashcompletiondir=no -Dzshcompletiondir=no"
+    if [[ -d build17 ]]; then
+      meson setup --reconfigure build17 $mesonArgs
+    else
+      meson setup build17 $mesonArgs
+    fi
+    if [[ $? -ne 0 ]]; then
+      echo PulseAudio meson setup failed, check logs above
+      exit 1
+    fi
+
+    ninja -C build17
+    if [[ $? -ne 0 ]]; then
+      echo PulseAudio build failed
+      exit 1
+    fi
+
+    sudo ninja -C build17 install
+    if [[ $? -ne 0 ]]; then
+      echo PulseAudio install failed
+      exit 1
+    fi
     sudo ldconfig
-    # copy configs and force an exit 0 just in case files are identical (we don't care but it will make pimod exit)
-    sudo cp /usr/share/pulseaudio/alsa-mixer/profile-sets/* /usr/local/share/pulseaudio/alsa-mixer/profile-sets/
-    cd ..
+    cd $script_path
+
+    # Switch the user's pulseaudio.service to 17.0.
+    # LD_LIBRARY_PATH is required: without it the daemon loads the system's older libpulse.
+    # Comments stay on their own lines: systemd would pass a comment after ExecStart= to PulseAudio.
+    dropinDir="$HOME/.config/systemd/user/pulseaudio.service.d"
+    dropin="$dropinDir/pa17.conf"
+    mkdir -p "$dropinDir"
+    newDropin="$(mktemp)"
+    cat > "$newDropin" <<EOT
+# Run PulseAudio 17.0 (installed in $paPrefix by dash's install.sh) for wideband (mSBC) calls.
+# Rollback: delete this file, run \`systemctl --user daemon-reload\`, then reboot.
+[Service]
+ExecStart=
+ExecStart=$paPrefix/bin/pulseaudio --daemonize=no
+# A frozen PulseAudio ignores SIGTERM. Kill it after 5 s instead of the default 90 s.
+TimeoutStopSec=5
+Environment=LD_LIBRARY_PATH=$paLibDir
+EOT
+    if [[ -f "$dropin" ]] && ! cmp -s "$newDropin" "$dropin"; then
+      echo "Backing up existing $dropin to $dropin.bak"
+      cp "$dropin" "$dropin.bak"
+    fi
+    mv "$newDropin" "$dropin"
+    systemctl --user daemon-reload || echo "Run 'systemctl --user daemon-reload' as your desktop user"
+    echo -e PulseAudio $paVersion installed in $paPrefix, enabled by $dropin
+    echo -e Reboot to switch to it, do not just restart PulseAudio while a phone is connected.
+    echo -e Reconnect the phone\'s Bluetooth afterwards so calls use wideband '(mSBC)\n'
 fi
 
 
@@ -264,9 +329,14 @@ if [ $ofono = false ]
         echo Package failed to install with error code $?, quitting check logs above
         exit 1
     fi
-    echo "Enabling Ofono in Pulse config"
-    sudo sed -i 's/load-module module-bluetooth-discover/load-module module-bluetooth-discover headset=ofono/g' /etc/pulse/default.pa
-    sudo tee -a /etc/pulse/default.pa <<'EOT'
+    # PulseAudio 17 from --pulseaudio reads its own default.pa
+    paDefault=/etc/pulse/default.pa
+    if [[ -f /opt/pulseaudio-17/etc/pulse/default.pa ]]; then
+      paDefault=/opt/pulseaudio-17/etc/pulse/default.pa
+    fi
+    echo "Enabling Ofono in Pulse config $paDefault"
+    sudo sed -i 's/load-module module-bluetooth-discover$/load-module module-bluetooth-discover headset=ofono/g' $paDefault
+    sudo tee -a $paDefault <<'EOT'
 
 ### Echo cancel and noise reduction
 .ifexists module-echo-cancel.so
@@ -372,172 +442,6 @@ else
   fi
   cd $script_path
 fi
-
-############################### h264bitstream #########################
-if [ $h264bitstream = false ]; then
-	echo -e Skipping h264bitstream '\n'
-else
-  #change to project root
-  cd $script_path
-
-  #clone h264bitstream
-  git clone $h264bitstreamRepo
-  if [[ $? -eq 0 ]]; then
-    echo -e h264bitstream Cloned ok '\n'
-  else
-    cd h264bitstream
-    if [[ $? -eq 0 ]]; then
-      git pull $h264bitstreamRepo
-      echo -e h264bitstream Cloned OK '\n'
-      cd ..
-    else
-      echo h264bitstream clone/pull error
-      exit 1
-    fi
-  fi
-
-  #change into folder
-  echo -e moving to h264bitstream '\n'
-  cd h264bitstream
-
-  echo Auto-reconfigure project
-  autoreconf -i
-
-  if [[ $? -eq 0 ]]; then
-    echo -e autoreconfed h264bitstream
-  else
-    echo Unable to autoreconf h264bitstream
-    exit 1
-  fi
-
-  echo Configuring h264bitstream
-
-  ./configure --prefix=/usr/local
-  if [[ $? -eq 0 ]]; then
-      echo -e h264bitstream configured successfully'\n'
-  else
-    echo h264bitstream configure failed with code $?
-    exit 1
-  fi
-
-  #beginning make
-  make -j$(nproc)
-
-  if [[ $? -eq 0 ]]; then
-    echo -e h264bitstream Make completed successfully '\n'
-  else
-    echo h264bitstream Make failed with code $?
-    exit 1
-  fi
-
-  #begin make install
-  sudo make install
-
-  if [[ $? -eq 0 ]]
-    then
-    echo -e h264bitstream installed ok'\n'
-    echo
-  else
-    echo h264bitstream install failed with code $?
-    exit 1
-  fi
-  cd $script_path
-fi
-
-###############################  gstreamer  #########################
-#check if gstreamer install is requested
-if [ $gstreamer = true ]; then
-  echo installing gstreamer
-
-  #change to project root
-  cd $script_path
-
-  #clone gstreamer
-  echo Cloning Gstreamer
-  git clone $gstreamerRepo
-  if [[ $? -eq 0 ]]; then
-    echo -e Gstreamer cloned OK
-  else
-    cd qt-gstreamer
-      if [[ $? -eq 0 ]]; then
-        git pull $gstreamerRepo
-        echo -e cloned OK '\n'
-        cd ..
-      else
-        echo Gstreamer clone/pull error
-        exit 1
-      fi
-  fi
-
-  #change into newly cloned directory
-  cd qt-gstreamer
-
-  if [ $BULLSEYE = true ] || [ $JAMMY = true ]; then
-    #apply 1.18 patch
-    echo Applying qt-gstreamer 1.18 patch
-    git apply $script_path/patches/qt-gstreamer-1.18.patch
-  fi
-
-  #apply greenline patch
-  echo Apply greenline patch
-  git apply $script_path/patches/greenline_fix.patch
-
-  #apply atomic patch
-  echo Apply atomic patch
-  git apply $script_path/patches/qt-gstreamer_atomic-load.patch
-
-  #create build directory
-  echo Creating Gstreamer build directory
-  mkdir build
-
-  if [[ $? -eq 0 ]]; then
-    echo -e Gstreamer build directory made
-  else
-    echo Unable to create Gstreamer build directory assuming it exists...
-  fi
-
-  cd build
-
-  #run cmake
-  echo Beginning cmake
-  cmake .. -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH) -DCMAKE_INSTALL_INCLUDEDIR=include -DQT_VERSION=5 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-std=c++11
-
-  if [[ $? -eq 0 ]]; then
-    echo -e Make ok'\n'
-  else
-    echo Gstreamer CMake failed
-    exit 1
-  fi
-
-  echo Making Gstreamer
-  make -j$(nproc)
-
-  if [[ $? -eq 0 ]]; then
-    echo -e Gstreamer make ok'\n'
-  else
-    echo Make failed with error code $?
-    exit 1
-  fi
-
-  #run make install
-  echo Beginning make install
-  sudo make install
-
-  if [[ $? -eq 0 ]]; then
-    echo -e Gstreamer installed ok'\n'
-  else
-    echo Gstreamer make install failed with error code $?
-    exit 1
-  fi
-
-  sudo ldconfig
-  cd $script_path
-
-else
-	echo -e Skipping Gstreamer'\n'
-fi
-
-
 
 ###############################  openauto  #########################
 if [ $openauto = false ]; then
