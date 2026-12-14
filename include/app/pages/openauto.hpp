@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QtWidgets>
+#include <atomic>
 #include <thread>
 
 #include "aasdk/TCP/TCPWrapper.hpp"
@@ -41,8 +42,18 @@ class OpenAutoWorker : public QObject {
     void create_usb_workers();
     void create_io_service_workers();
     void handleSuspendResume(bool before);
-    void waitForWlanAndRestart();
-    bool isWlanReady() const;
+
+    // Resume sequencer: runs every kResumeTickMs after a resume until Android Auto is back.
+    // Everything that does not depend on something else starts at once and in parallel:
+    // listener, Bluetooth reconnect (as soon as the adapter is back), hotspot start (as soon as
+    // wlan0 is back), audio-chain check. Each stage is logged relative to the resume signal.
+    void resumeTick();
+    void resumeTickBluetooth(qint64 elapsed);
+    void resumeTickHotspot(qint64 elapsed);
+    void resumeTickAudio(qint64 elapsed);
+    void resumeTickPhoneOnHotspot();
+    void stopResumeSequence(const std::string &reason);
+    QString wlan0IPv4() const;
 
     libusb_context *usb_context;
     boost::asio::io_service io_service;
@@ -59,8 +70,21 @@ class OpenAutoWorker : public QObject {
     std::shared_ptr<openauto::App> app;
     std::vector<std::thread> thread_pool;
     QTimer *resume_timer_ = nullptr;
-    int resume_attempts_ = 0;
-    bool resume_pending_ = false;
+    QProcess *hotspot_process_ = nullptr;
+    QProcess *audio_process_ = nullptr;
+    QString hotspot_connection_;
+    bool resume_running_ = false;
+    bool wlan0_seen_ = false;
+    bool hotspot_up_ = false;
+    bool hotspot_kick_done_ = false;   // stop trying to start the hotspot ourselves
+    int hotspot_kicks_ = 0;
+    qint64 hotspot_last_kick_ = 0;
+    bool bt_adapter_ready_ = false;
+    int bt_attempts_ = 0;
+    qint64 bt_last_attempt_ = 0;
+    qint64 audio_last_check_ = 0;
+    bool phone_on_hotspot_ = false;
+    std::atomic<bool> audio_gate_open_{true};
 };
 
 class OpenAutoFrame : public QWidget {

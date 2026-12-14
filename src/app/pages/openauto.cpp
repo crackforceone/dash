@@ -2,6 +2,58 @@
 
 #include <QNetworkInterface>
 #include <QAbstractSocket>
+#include <QBluetoothLocalDevice>
+#include <QFile>
+#include <QProcess>
+
+#include "openauto/ResumeTiming.hpp"
+
+namespace
+{
+constexpr int kResumeTickMs = 200;
+constexpr qint64 kResumeGiveUpMs = 90000;
+// Audio: dash_mic / dash_out are rebuilt by ~/.config/pulse/dash-audio.sh after the USB audio
+// devices come back. Before kAudioMinMs a stale dash_out from before the suspend can still exist,
+// so presence only counts from then on. kAudioCapMs bounds the wait (a missing mic must never
+// keep Android Auto from coming back).
+constexpr qint64 kAudioMinMs = 1500;
+constexpr qint64 kAudioCapMs = 6000;
+constexpr qint64 kAudioCheckEveryMs = 400;
+// One PulseAudio query may take this long. A frozen PulseAudio (seen once when the USB audio devices
+// lost power mid-stream) never answers; without a limit the query would hang and hold the gate shut.
+constexpr qint64 kAudioQueryTimeoutMs = 1500;
+constexpr qint64 kBluetoothRetryAfterMs = 8000;
+constexpr int kBluetoothMaxAttempts = 3;
+constexpr qint64 kHotspotRetryAfterMs = 10000;
+constexpr int kHotspotMaxKicks = 2;
+
+// Starts the hotspot connection on wlan0 if NetworkManager has the device but has not started
+// anything yet. NetworkManager's own autoconnect waits 6-9 s here (measured), most likely for
+// its first Wi-Fi scan, which an access point does not need.
+// Exit codes: 0 started, 70 wlan0 not ready yet, 71 NetworkManager already activating, 72 no such
+// connection, anything else = nmcli's own exit code (e.g. 4 "activation failed", which is what a
+// polkit "Not authorized" gives). The script's own codes are kept clear of nmcli's (0-10).
+const char *kHotspotScript = R"SH(
+st=$(nmcli -t -g GENERAL.STATE device show wlan0 2>/dev/null)
+case "$st" in
+  30*) ;;
+  ""|0*|10*|20*) echo "wlan0 state: ${st:-not known to NetworkManager yet}"; exit 70 ;;
+  *) echo "wlan0 state: $st"; exit 71 ;;
+esac
+nmcli -t -g connection.id connection show id "$1" >/dev/null 2>&1 || { echo "no NetworkManager connection named '$1'"; exit 72; }
+# Start the hotspot in the background, then abort NetworkManager's Wi-Fi scan: wpa_supplicant
+# only starts the access point after the scan, which takes ~6 s on this dongle (41 channels,
+# 16 of them passive radar channels). Needs /etc/sudoers.d/dash-wifi-scan; without it this
+# just fails and the hotspot comes up after the scan as before.
+nmcli --wait 20 connection up id "$1" ifname wlan0 2>&1 &
+up=$!
+for delay in 0.3 0.7; do
+  sleep "$delay"
+  echo "scan-abort: $(sudo -n /usr/sbin/iw dev wlan0 scan abort 2>&1 || true)"
+done
+wait "$up"
+)SH";
+}
 
 #include "app/config.hpp"
 #include "app/widgets/progress.hpp"
@@ -34,8 +86,11 @@ OpenAutoWorker::OpenAutoWorker(std::function<void(bool)> callback, bool night_mo
     aa_handler->setServiceFactory(&service_factory);
 
     this->resume_timer_ = new QTimer(this);
-    this->resume_timer_->setInterval(500);
-    connect(this->resume_timer_, &QTimer::timeout, [this]() { this->waitForWlanAndRestart(); });
+    this->resume_timer_->setInterval(kResumeTickMs);
+    connect(this->resume_timer_, &QTimer::timeout, this, [this]() { this->resumeTick(); });
+
+    // After a resume, hold the phone back until the audio chain is rebuilt (bounded, see resumeTickAudio).
+    openauto::resume::setSocketInfoGate([this]() { return this->audio_gate_open_.load(); });
 
     connect(&arbiter, &Arbiter::systemSuspending, this, &OpenAutoWorker::handleSuspendResume);
 }
@@ -77,82 +132,326 @@ void OpenAutoWorker::handleSuspendResume(bool before)
     if(before)
     {
         DASH_LOG(info) << "[OpenAutoWorker] System suspending: closing wireless listener.";
-        resume_pending_ = false;
-        resume_attempts_ = 0;
-        if(resume_timer_->isActive())
-        {
-            resume_timer_->stop();
-        }
+        this->stopResumeSequence("system suspending");
         this->app->prepareForSuspend();
+        return;
     }
-    else
+
+    DASH_LOG(info) << "[OpenAutoWorker] System resumed: starting reconnect sequence.";
+    openauto::resume::begin();
+    openauto::resume::mark(openauto::resume::kSignal);
+
+    resume_running_ = true;
+    wlan0_seen_ = false;
+    hotspot_up_ = false;
+    hotspot_kick_done_ = false;
+    hotspot_kicks_ = 0;
+    hotspot_last_kick_ = -kHotspotRetryAfterMs;
+    bt_adapter_ready_ = false;
+    bt_attempts_ = 0;
+    bt_last_attempt_ = 0;
+    audio_last_check_ = -kAudioCheckEveryMs;
+    phone_on_hotspot_ = false;
+    audio_gate_open_ = false;
+
+    const QByteArray connection = qgetenv("DASH_HOTSPOT_CONNECTION");
+    hotspot_connection_ = connection.isEmpty() ? QString::fromStdString(this->configuration->getWifiSSID())
+                                               : QString::fromLocal8Bit(connection);
+
+    // The listener binds 0.0.0.0:5000, it needs neither wlan0 nor audio.
+    this->app->restartWirelessAfterResume();
+
+    this->resumeTick();
+    resume_timer_->start();
+}
+
+void OpenAutoWorker::stopResumeSequence(const std::string &reason)
+{
+    if(resume_timer_->isActive())
     {
-        DASH_LOG(info) << "[OpenAutoWorker] System resumed: waiting for PulseAudio and wlan0 before restarting wireless listener.";
-        resume_pending_ = true;
-        resume_attempts_ = 0;
-        // Delay wlan polling by 5s to allow PulseAudio's echo-cancel module to
-        // fully reinitialize its USB source before a new AA session can start.
-        // Without this delay there is a race where the phone reconnects before
-        // ec_out is ready, causing the microphone to silently fail.
-        QTimer::singleShot(5000, this, [this]() {
-            if(resume_pending_ && !resume_timer_->isActive())
-            {
-                resume_timer_->start();
-            }
-        });
+        resume_timer_->stop();
+    }
+    if(hotspot_process_ != nullptr)
+    {
+        hotspot_process_->kill();
+    }
+    if(audio_process_ != nullptr)
+    {
+        audio_process_->kill();
+    }
+    resume_running_ = false;
+    audio_gate_open_ = true;
+    openauto::resume::finish(reason);
+}
+
+void OpenAutoWorker::resumeTick()
+{
+    if(!resume_running_)
+    {
+        return;
+    }
+
+    if(!openauto::resume::active())
+    {
+        // Ended by the first video frame (summary already logged).
+        this->stopResumeSequence("done");
+        return;
+    }
+
+    const qint64 elapsed = openauto::resume::elapsedMs();
+    if(elapsed > kResumeGiveUpMs)
+    {
+        DASH_LOG(warning) << "[OpenAutoWorker] Android Auto not back " << kResumeGiveUpMs / 1000
+                          << " s after resume; stopping the resume sequence (normal reconnect logic continues).";
+        this->stopResumeSequence("gave up after 90 s");
+        return;
+    }
+
+    this->resumeTickBluetooth(elapsed);
+    this->resumeTickHotspot(elapsed);
+    this->resumeTickAudio(elapsed);
+    this->resumeTickPhoneOnHotspot();
+}
+
+void OpenAutoWorker::resumeTickBluetooth(qint64 elapsed)
+{
+    namespace resume = openauto::resume;
+
+    if(resume::reached(resume::kPhoneBluetooth))
+    {
+        return;
+    }
+
+    if(!bt_adapter_ready_)
+    {
+        const auto adapters = QBluetoothLocalDevice::allDevices();
+        if(adapters.isEmpty())
+        {
+            return;
+        }
+        QBluetoothLocalDevice adapter(adapters.first().address());
+        if(!adapter.isValid() || adapter.hostMode() == QBluetoothLocalDevice::HostPoweredOff)
+        {
+            return;
+        }
+        bt_adapter_ready_ = true;
+        resume::mark("Bluetooth adapter ready");
+    }
+
+    // The phone gets the hotspot details only once wlan0 has its IP (AndroidBluetoothServer
+    // holds them back), so reconnecting Bluetooth in parallel with the hotspot start is safe.
+    if(bt_attempts_ == 0 || (bt_attempts_ < kBluetoothMaxAttempts && elapsed - bt_last_attempt_ >= kBluetoothRetryAfterMs))
+    {
+        ++bt_attempts_;
+        bt_last_attempt_ = elapsed;
+        resume::mark(bt_attempts_ == 1 ? std::string("Bluetooth reconnect started")
+                                       : "Bluetooth reconnect retry " + std::to_string(bt_attempts_ - 1));
+        this->service_factory.autoconnectBluetooth();
     }
 }
 
-bool OpenAutoWorker::isWlanReady() const
+void OpenAutoWorker::resumeTickHotspot(qint64 elapsed)
+{
+    namespace resume = openauto::resume;
+
+    if(hotspot_up_)
+    {
+        return;
+    }
+
+    if(!wlan0_seen_)
+    {
+        if(!QNetworkInterface::interfaceFromName("wlan0").isValid())
+        {
+            return;
+        }
+        wlan0_seen_ = true;
+        resume::mark("wlan0 present");
+    }
+
+    if(!this->wlan0IPv4().isEmpty())
+    {
+        hotspot_up_ = true;
+        resume::mark("hotspot up (wlan0 has its IP)");
+        return;
+    }
+
+    if(hotspot_kick_done_ || hotspot_process_ != nullptr || hotspot_connection_.isEmpty())
+    {
+        return;
+    }
+    // After a successful "connection up", only try again if wlan0 still has no IP 10 s later.
+    if(hotspot_kicks_ >= kHotspotMaxKicks ||
+       (hotspot_kicks_ > 0 && elapsed - hotspot_last_kick_ < kHotspotRetryAfterMs))
+    {
+        return;
+    }
+
+    hotspot_process_ = new QProcess(this);
+    QProcess *process = hotspot_process_;
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, elapsed](int exitCode, QProcess::ExitStatus status) {
+                namespace resume = openauto::resume;
+                const QString output = QString::fromLocal8Bit(process->readAll()).trimmed();
+                hotspot_process_ = nullptr;
+                process->deleteLater();
+                if(!resume_running_ || status != QProcess::NormalExit)
+                {
+                    return;
+                }
+                switch(exitCode)
+                {
+                    case 0:
+                        ++hotspot_kicks_;
+                        hotspot_last_kick_ = elapsed;
+                        resume::mark("hotspot started by dash (nmcli connection up)");
+                        for(const auto &line : output.split('\n'))
+                        {
+                            if(line.startsWith("scan-abort:"))
+                            {
+                                DASH_LOG(info) << "[OpenAutoWorker] " << line.trimmed().toStdString();
+                            }
+                        }
+                        break;
+                    case 70:
+                        // NetworkManager has not taken over wlan0 yet: the next tick asks again.
+                        break;
+                    case 71:
+                        hotspot_kick_done_ = true;
+                        resume::mark("NetworkManager started the hotspot on its own");
+                        break;
+                    default:
+                        hotspot_kick_done_ = true;
+                        DASH_LOG(warning) << "[OpenAutoWorker] Could not start the hotspot '"
+                                          << hotspot_connection_.toStdString() << "' (exit " << exitCode << "): "
+                                          << output.toStdString()
+                                          << ". Relying on NetworkManager autoconnect (slower)."
+                                          << (output.contains("authoriz", Qt::CaseInsensitive)
+                                                  ? " dash needs the polkit rule that allows it to control NetworkManager."
+                                                  : "");
+                        break;
+                }
+            });
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    process->start("sh", {"-c", kHotspotScript, "dash-hotspot", hotspot_connection_});
+}
+
+void OpenAutoWorker::resumeTickAudio(qint64 elapsed)
+{
+    namespace resume = openauto::resume;
+
+    if(audio_gate_open_)
+    {
+        return;
+    }
+
+    // The cap applies even while a query is still running: a hanging pactl must not hold the phone back.
+    if(elapsed >= kAudioCapMs)
+    {
+        // A query still running is left to `timeout`, which ends it within kAudioQueryTimeoutMs.
+        audio_gate_open_ = true;
+        resume::mark("audio chain not ready after 6 s, continuing without it");
+        DASH_LOG(warning) << "[OpenAutoWorker] dash_out/dash_mic not in PulseAudio "
+                          << kAudioCapMs / 1000 << " s after resume. Starting Android Auto anyway.";
+        return;
+    }
+
+    if(audio_process_ != nullptr)
+    {
+        // audio_last_check_ is when the running query started. `timeout` normally ends a hanging query;
+        // this kill is only the fallback if `timeout` itself does not return.
+        if(elapsed - audio_last_check_ >= 2 * kAudioQueryTimeoutMs)
+        {
+            audio_process_->kill();
+        }
+        return;
+    }
+
+    if(elapsed < kAudioMinMs || elapsed - audio_last_check_ < kAudioCheckEveryMs)
+    {
+        return;
+    }
+    audio_last_check_ = elapsed;
+
+    audio_process_ = new QProcess(this);
+    QProcess *process = audio_process_;
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process](int, QProcess::ExitStatus) {
+                const QString output = QString::fromLocal8Bit(process->readAllStandardOutput());
+                const bool timedOut = process->exitStatus() == QProcess::CrashExit || process->exitCode() == 137;
+                audio_process_ = nullptr;
+                process->deleteLater();
+                if(!resume_running_ || audio_gate_open_)
+                {
+                    return;
+                }
+                if(timedOut)
+                {
+                    DASH_LOG(warning) << "[OpenAutoWorker] PulseAudio did not answer within "
+                                      << kAudioQueryTimeoutMs << " ms (frozen?); asking again.";
+                    return;
+                }
+                if(output.contains("\tdash_out\t") && output.contains("\tdash_mic\t"))
+                {
+                    audio_gate_open_ = true;
+                    openauto::resume::mark("audio chain ready (dash_out + dash_mic)");
+                }
+            });
+    // GNU timeout kills the whole process group (sh and a hanging pactl), which QProcess::kill alone
+    // would not: it only kills sh and would leave pactl behind.
+    process->start("timeout", {"-s", "KILL", QString::number(kAudioQueryTimeoutMs / 1000.0, 'f', 1), "sh", "-c",
+                               "pactl list short sinks; pactl list short sources"});
+}
+
+void OpenAutoWorker::resumeTickPhoneOnHotspot()
+{
+    if(phone_on_hotspot_ || !hotspot_up_)
+    {
+        return;
+    }
+
+    // A complete ARP entry on wlan0 means the phone has joined and has an IP from dnsmasq.
+    QFile arp("/proc/net/arp");
+    if(!arp.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        return;
+    }
+    const auto lines = QString::fromLatin1(arp.readAll()).split('\n', QString::SkipEmptyParts);
+    for(int i = 1; i < lines.size(); ++i)
+    {
+        const auto fields = lines[i].simplified().split(' ');
+        if(fields.size() >= 6 && fields[5] == "wlan0" && fields[2] == "0x2")
+        {
+            phone_on_hotspot_ = true;
+            openauto::resume::mark("phone joined the hotspot (has an IP)");
+            return;
+        }
+    }
+}
+
+QString OpenAutoWorker::wlan0IPv4() const
 {
     QNetworkInterface iface = QNetworkInterface::interfaceFromName("wlan0");
     if(!iface.isValid())
     {
-        return false;
+        return QString();
     }
 
     auto flags = iface.flags();
     if(!(flags & QNetworkInterface::IsUp) || !(flags & QNetworkInterface::IsRunning))
     {
-        return false;
+        return QString();
     }
 
-    const auto entries = iface.addressEntries();
-    for(const auto& entry : entries)
+    for(const auto& entry : iface.addressEntries())
     {
         if(entry.ip().protocol() == QAbstractSocket::IPv4Protocol && !entry.ip().isLoopback())
         {
-            return true;
+            return entry.ip().toString();
         }
     }
 
-    return false;
-}
-
-void OpenAutoWorker::waitForWlanAndRestart()
-{
-    if(!resume_pending_)
-    {
-        resume_timer_->stop();
-        return;
-    }
-
-    ++resume_attempts_;
-    if(this->isWlanReady())
-    {
-        DASH_LOG(info) << "[OpenAutoWorker] wlan0 is ready. Restarting wireless listener.";
-        resume_pending_ = false;
-        resume_timer_->stop();
-        this->app->restartWirelessAfterResume();
-        this->service_factory.autoconnectBluetooth();
-        return;
-    }
-
-    if(resume_attempts_ >= 60)
-    {
-        DASH_LOG(warning) << "[OpenAutoWorker] wlan0 still not ready after 30s, continuing to wait.";
-        resume_attempts_ = 0;
-    }
+    return QString();
 }
 
 OpenAutoFrame::OpenAutoFrame(QWidget *parent) : QWidget(parent)

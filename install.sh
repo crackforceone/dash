@@ -557,7 +557,12 @@ else
     cd openauto
     if [[ $? -eq 0 ]]; then
       git pull $openautoRepo
-      echo -e Openauto cloned OK'\n'
+      if [[ $? -eq 0 ]]; then
+        echo -e Openauto cloned OK'\n'
+      else
+        # Typically local changes that conflict with the update. The build continues with the code as it is.
+        echo -e WARNING: git pull of openauto failed, building the local checkout as it is'\n'
+      fi
       cd ..
     else
       echo Openauto clone/pull error
@@ -607,6 +612,34 @@ else
     echo Openauto make install failed with error code $?
     exit 1
   fi
+
+  # `make install` puts the library into /usr/local/lib/lib/, where the dynamic loader does not look.
+  # Install the library just built into /usr/local/lib itself and point libopenauto.so.2 at it.
+  echo Installing libopenauto into /usr/local/lib
+  newLib=$(readlink ../lib/libopenauto.so.2)
+  if [[ -z "$newLib" || ! -f "../lib/$newLib" ]]; then
+    echo Could not find the openauto library just built in $(realpath ../lib)
+    exit 1
+  fi
+  # Older versions left in /usr/local/lib can be picked by ldconfig as libopenauto.so.2; keep them in a subfolder.
+  sudo mkdir -p /usr/local/lib/openauto-backup
+  for oldLib in /usr/local/lib/libopenauto.so.2.1.*; do
+    if [[ -e "$oldLib" && "$(basename "$oldLib")" != "$newLib" ]]; then
+      echo "Moving old $(basename "$oldLib") to /usr/local/lib/openauto-backup/"
+      sudo mv -f "$oldLib" /usr/local/lib/openauto-backup/
+    fi
+  done
+  # `install` replaces the files instead of overwriting them in place, so a running dash is not affected.
+  sudo install -m 644 "../lib/$newLib" ../lib/libbtservice_proto.so /usr/local/lib/
+  sudo ln -sf "$newLib" /usr/local/lib/libopenauto.so.2
+  sudo ln -sf libopenauto.so.2 /usr/local/lib/libopenauto.so
+  sudo ldconfig
+  if [[ "$(readlink /usr/local/lib/libopenauto.so.2)" == "$newLib" ]]; then
+    echo -e Installed /usr/local/lib/$newLib'\n'
+  else
+    echo libopenauto.so.2 points to $(readlink /usr/local/lib/libopenauto.so.2) instead of $newLib
+    exit 1
+  fi
   cd $script_path
 fi
 
@@ -633,7 +666,13 @@ else
 
 	echo -e Installing dash'\n'
   echo Running CMake for dash
-  cmake ${installArgs} -DGST_BUILD=TRUE ../
+  # Build against the openauto checkout next to dash. Without this, Findopenauto.cmake falls back to
+  # whatever it finds under /usr/local (headers in /usr/local/include/include), which can be an older version.
+  openautoArgs=""
+  if [[ -f "$script_path/openauto/include/OpenautoLog.hpp" ]]; then
+    openautoArgs="-DOPENAUTO_INCLUDE_DIR=$script_path/openauto/include -DOPENAUTO_LIB_DIR=$script_path/openauto/lib"
+  fi
+  cmake ${installArgs} ${openautoArgs} -DGST_BUILD=TRUE ../
   if [[ $? -eq 0 ]]; then
     echo -e Dash CMake OK'\n'
   else
