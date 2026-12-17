@@ -195,28 +195,30 @@ void bmw_e61::reversesensor(QByteArray payload) {
 }
 
 
-//130 (CAN ID changed from 551 to 130)
-//(A, B, C, D, E, F, G, H)
-// D - Bitfield.
-
-//     0xA0 / 160 - Engine off, "On"
-//     0x20 / 32 - Engine turning on (500ms)
-//     0x00 / 0 - Engine turning on (2500ms)
-//     0x80 / 128 - Engine running
-//     0x00 / 0 - Engine shutting down (2500ms)
-//     0x20 / 32 - Engine off
-
-// Additional states being monitored:
-//     0x41, 0x45, 0x55 - Active states
-//     0x40, 0x00 - Trigger pause states
+//130 (CAN ID changed from 551 to 130): terminal status, byte 0
+//     0x00 - engine off
+//     0x40 - engine off (key being inserted)
+//     0x41 - engine off, key in position 1 (also while the engine is stopped)
+//     0x45 - engine running (also key in position 2)
+//     0x55 - engine turning on (from the key or auto start-stop)
+// PAUSE is sent on the change from 0x41/0x45/0x55 to 0x40/0x00 (ignition off). An auto
+// start-stop engine stop (0x45 -> 0x41) does not pause.
 
 void bmw_e61::engineUpdate(QByteArray payload){
     static uint8_t previousState = 0xFF; // Track previous state
-    uint8_t currentState = static_cast<uint8_t>(payload.at(3));
+    if (payload.size() < 1)
+        return;
+    uint8_t currentState = static_cast<uint8_t>(payload.at(0));
     
     // Check for state change from active states (0x41, 0x45, 0x55) to pause states (0x40, 0x00)
     if ((previousState == 0x41 || previousState == 0x45 || previousState == 0x55) &&
         (currentState == 0x40 || currentState == 0x00)) {
+        // Ignition off: pause the phone's music. The phone then stops the media channel and
+        // openauto closes its audio streams while PulseAudio is still healthy, well before the
+        // radio-on signal drops and cuts power to the USB hubs (sound cards gone mid-stream can
+        // freeze PulseAudio and block Android Auto from reconnecting after resume).
+        E61_LOG(info) << "ignition off (0x130 byte 0: 0x" << std::hex << int(previousState)
+                      << " -> 0x" << int(currentState) << std::dec << "): sending PAUSE to the phone";
         this->aa_handler->injectButtonPress(aasdk::proto::enums::ButtonCode::PAUSE);
     }
     
