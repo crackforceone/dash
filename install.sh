@@ -1,7 +1,7 @@
 #!/bin/bash
 
 #repo addresses
-aasdkRepo="https://github.com/OpenDsh/aasdk"
+aasdkRepo="https://github.com/crackforceone/aasdk"
 openautoRepo="https://github.com/crackforceone/openauto"
 pulseaudioRepo="https://gitlab.freedesktop.org/pulseaudio/pulseaudio.git"
 
