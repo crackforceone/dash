@@ -14,11 +14,13 @@ if(NOT TAGLIB_MIN_VERSION)
   set(TAGLIB_MIN_VERSION "1.11.1")
 endif(NOT TAGLIB_MIN_VERSION)
 
-if(NOT WIN32)
+# taglib-config reports host paths and is unusable when cross compiling (Yocto
+# replaces it with a stub); fall back to find_path/find_library there.
+if(NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)
     find_program(TAGLIBCONFIG_EXECUTABLE NAMES taglib-config PATHS
        ${BIN_INSTALL_DIR}
     )
-endif(NOT WIN32)
+endif(NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)
 
 #reset vars
 set(TAGLIB_LIBRARIES)
