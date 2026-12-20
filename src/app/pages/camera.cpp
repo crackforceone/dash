@@ -9,6 +9,7 @@
 #include "app/window.hpp"
 
 #include "app/pages/camera.hpp"
+#include "app/kms_plane.hpp"
 
 /////////////////////////
 #include <fcntl.h>
@@ -194,6 +195,10 @@ void CameraPage::init_gstreamer_pipeline(std::string desc, bool sync)
         double x = (1 - width) / 2.0;
         double y = (1 - height);
         pipeline = pipeline +
+                   // rsvgoverlay only takes BGRA. The decoder outputs NV12 (its RGB output needs RGA,
+                   // which is off with GST_MPP_NO_RGA=1 / broken on >4 GB boards), so convert in
+                   // software here, only when the overlay is on. Passthrough if already BGRA.
+                   " ! videoconvert n-threads=2 ! video/x-raw,format=BGRA" +
                    // Static background overlay — loaded from file once, never updated
                    " ! rsvgoverlay name=staticoverlay location=/tmp/dash_camera_overlay.svg width-relative=" + std::to_string(width) + " height-relative=" + std::to_string(height) + " x-relative=" + std::to_string(x) + " y-relative=" + std::to_string(y) +
                    // Dynamic guide-lines overlay — receives small SVG on each steering update
@@ -205,20 +210,10 @@ void CameraPage::init_gstreamer_pipeline(std::string desc, bool sync)
 
     
     // Get plane ID from DRM
-    int planeId = 93; // Default fallback
-    int fd = ::open("/dev/dri/card0", O_RDWR);  // Use global open() function
-    if (fd >= 0) {
-        drmModePlaneRes* planes = drmModeGetPlaneResources(fd);
-        if (planes && planes->count_planes > 1) {
-            drmModePlane* plane = drmModeGetPlane(fd, planes->planes[1]);
-            if (plane) {
-                planeId = plane->plane_id;
-                drmModeFreePlane(plane);
-            }
-            drmModeFreePlaneResources(planes);
-        }
-        ::close(fd);  // Also use global close()
-    }            
+    // A free overlay plane other than Android Auto's that can scan out NV12 (and BGRA, when the
+    // overlay is on), see kms_plane.hpp.
+    int planeId = dash_camera_plane(DRM_FORMAT_NV12, 93);
+    DASH_LOG(info) << "[CameraPage] Video plane " << planeId;            
     
     GstElement* kmssink = gst_element_factory_make("kmssink", "kmssink");
     if (!kmssink) {
@@ -1001,7 +996,7 @@ void CameraPage::connect_local_stream()
     DASH_LOG(info) << "[CameraPage] Creating GStreamer pipeline with " << this->config->get_cam_local_device().toStdString();
     std::string pipeline = "v4l2src device=" + this->config->get_cam_local_device().toStdString() +
                             " ! capsfilter caps=\"video/x-raw,width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height()) + ";image/jpeg,width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height()) + "\"" +
-                            " ! mppjpegdec ! mpph264enc ! h264parse ! mppvideodec format=BGRA";
+                            " ! mppjpegdec ! mpph264enc ! h264parse ! mppvideodec format=NV12";
                             //" ! rsvgoverlay location=/tmp/dash_camera_overlay.svg" +    
                             //" ! capsfilter  name=mycapsfilter";
     //" ! kmssink plane-id=79 skip-vsync=true" +

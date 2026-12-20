@@ -17,6 +17,7 @@
 #include "app/window.hpp"
 
 #include "app/pages/cccpage.hpp"
+#include "app/kms_plane.hpp"
 
 CCCPage::CCCPage(Arbiter &arbiter, QWidget *parent)
     : QWidget(parent)
@@ -404,17 +405,20 @@ void CCCPage::connect_local_stream()
     int width = 1200;
     int height = 720;
 
-    // Use the plane that works for CLI testing; the DRM probe above was landing on
-    // an unusable plane and kmssink would never present video.
-    int planeId = 79;
+    // A free overlay plane other than Android Auto's that can scan out NV12, see kms_plane.hpp.
+    // Was fixed to 79, which doesn't exist on newer kernels ("Could not find a plane for crtc").
+    int planeId = dash_camera_plane(DRM_FORMAT_NV12, 79);
+    DASH_LOG(info) << "[CCCPage] Video plane " << planeId;
 
 
 
     DASH_LOG(info) << "[CCCPage] Creating GStreamer pipeline with " << this->config->get_cam_ccc_device().toStdString();
     std::string pipeline = "v4l2src device=" + this->config->get_cam_ccc_device().toStdString() +
                            " ! image/jpeg,width=" + std::to_string(res.width()) +
-                           ",height=" + std::to_string(res.height()) + ",framerate=15/1" +
-                           " ! mppjpegdec ! mpph264enc ! h264parse ! mppvideodec format=RGB" +
+                           // No fixed framerate: take whatever the camera offers. A hard-coded
+                           // 15/1 fails with not-negotiated on firmware that only does 30/1.
+                           ",height=" + std::to_string(res.height()) +
+                           " ! mppjpegdec ! mpph264enc ! h264parse ! mppvideodec format=NV12" +
                            " ! kmssink plane-id=" + std::to_string(planeId) +
                            " bus-id=display-subsystem skip-vsync=true" +
                            " render-rectangle=\"<" +
