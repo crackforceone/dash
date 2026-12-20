@@ -38,6 +38,18 @@ class OpenAutoWorker : public QObject {
     inline void set_opacity(unsigned int alpha) { this->service_factory.setOpacity(alpha); }
     inline void update_size() { this->service_factory.resize(); }
     inline void send_key_event(QKeyEvent *event) { this->service_factory.sendKeyEvent(event); }
+    // Drop the AA session so the phone reconnects with the margins for the current frame size.
+    void restart_session();
+    inline void reconnect_bluetooth() { this->service_factory.reconnectBluetooth(); }
+    // Keep the last AA picture until the restarted session shows its first frame.
+    inline void hold_video() { this->service_factory.holdVideoForRestart(); }
+    // Live resize (UpdateUiConfig): crop/plane switch once the phone confirmed its new layout.
+    inline void defer_layout() { this->service_factory.deferVideoLayout(); }
+    inline uint32_t ui_inset_right() const { return this->service_factory.uiInsetRight(); }
+    // Sends the right UI inset for the current AA frame (if changed, or always with force).
+    inline void update_ui_inset(bool force) { this->service_factory.updateUiInset(force); }
+    // Experimental: UpdateUiConfigRequest (0x8009), insets in video pixels.
+    inline bool send_ui_config(uint32_t top, uint32_t bottom, uint32_t left, uint32_t right) { return this->service_factory.sendUiConfig(top, bottom, left, right); }
    private:
     void create_usb_workers();
     void create_io_service_workers();
@@ -95,10 +107,14 @@ class OpenAutoFrame : public QWidget {
 
    protected:
     inline void enterEvent(QEvent *) { this->setFocus(); }
+    void resizeEvent(QResizeEvent *event) override;
 
    signals:
     void toggle(bool enable);
+    void resized();
 };
+
+class SnesWidget;
 
 class OpenAutoPage : public QStackedWidget, public Page {
     Q_OBJECT
@@ -139,9 +155,25 @@ class OpenAutoPage : public QStackedWidget, public Page {
     };
 
     QWidget *connect_msg();
+    // Double tap on the rail button: AA at 2/3 width with the emulator on the right, or back.
+    void toggle_split();
+    // Sizes frame and emulator directly (also while hidden), so the frame has its real size
+    // when the phone connects and asks for the margins.
+    void layout_split();
+    // AA is back after a toggle: switch emulator and layout in one step.
+    void finish_restart();
+    // Tells the phone how much of the right side to leave free (0 at full width).
+    void send_ui_inset();
 
     Config *config;
     OpenAutoFrame *frame;
+    QWidget *split = nullptr;
+    SnesWidget *snes = nullptr;
+    bool aa_active = false;
+    bool split_target = false;  // wanted layout (applied at once, or with AA's first new frame)
+    bool restarting = false;    // AA session restarting for a toggle
+    int restart_id = 0;
+    bool ui_config_inset = false;  // experiment state (DASH_UICONFIG_EXPERIMENT=1)
     OpenAutoWorker *worker;
     const QString connected_icon_name;
 };

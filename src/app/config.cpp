@@ -13,6 +13,7 @@ Config::Config()
     this->radio_muted = this->settings.value("Pages/Media/Radio/muted", true).toBool();
     this->radio_plugin = this->settings.value("Pages/Media/Radio/plugin", "unloader").toString();
     this->media_home = this->settings.value("Pages/Media/Local/home", QDir().absolutePath()).toString();
+    this->snes_rom = this->settings.value("Pages/OpenAuto/Snes/rom", QString()).toString();
     this->si_units = this->settings.value("Pages/Vehicle/si_units", false).toBool();
     // 0 - SocketCAN
     // 1 - Elm 327 USB

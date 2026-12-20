@@ -78,6 +78,10 @@ message(INFO "${GST_LIBRARIES}")
 
 link_directories(${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
 
+# Gamepad input for the SNES emulator in the Android Auto split view.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBEVDEV REQUIRED libevdev)
+
 file(GLOB_RECURSE source_files ${sources_directory}/*.cpp ${include_directory}/*.hpp ${resources_directory}/*.qrc)
 
 add_subdirectory(plugins)
@@ -115,6 +119,7 @@ target_include_directories(dash SYSTEM PRIVATE
     ${TAGLIB_INCLUDE_DIRS}
     ${include_directory}
     ${LIBDRM_INCLUDE_DIRS}
+    ${LIBEVDEV_INCLUDE_DIRS}
     )
 
 target_link_libraries(dash
@@ -142,6 +147,8 @@ target_link_libraries(dash
     ${Qt5QuickWidgets_LIBRARIES}
     ${TAGLIB_LIBRARIES}
     ${LIBDRM_LIBRARIES} 
+    ${LIBEVDEV_LIBRARIES}
+    ${CMAKE_DL_LIBS}
     )
 
 install(TARGETS dash DESTINATION bin)

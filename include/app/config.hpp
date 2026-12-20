@@ -49,6 +49,14 @@ class Config : public QObject {
             this->settings.setValue("Pages/Media/Radio/plugin", this->radio_plugin);
     }
 
+    // ROM for the emulator in the Android Auto split view. Empty: first *.sfc/*.smc in ~/roms/snes.
+    inline QString get_snes_rom() { return this->snes_rom; }
+    inline void set_snes_rom(QString snes_rom)
+    {
+        this->snes_rom = snes_rom;
+        this->settings.setValue("Pages/OpenAuto/Snes/rom", this->snes_rom);
+        this->settings.sync();  // survives a power cut in the car
+    }
     inline QString get_media_home() { return this->media_home; }
     inline void set_media_home(QString media_home)
     {
@@ -200,6 +208,7 @@ class Config : public QObject {
     bool radio_muted;
     QString radio_plugin;
     QString media_home;
+    QString snes_rom;
     bool si_units;
     ICANBus::VehicleBusType vehicle_can_bus;
     QString vehicle_interface;

@@ -77,6 +77,7 @@ class Arbiter : public QObject {
     void control_bar_changed(bool enabled);
     void curr_quick_view_changed(QuickView *quick_view);
     void curr_page_changed(Page *page);
+    void page_double_tapped(Page *page);
     void page_changed(Page *page, bool enabled);
     void fullscreen_changed(bool fullscreen);
     void curr_fullscreen_toggler_changed(FullscreenToggler *toggler);

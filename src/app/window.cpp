@@ -54,11 +54,21 @@ Dash::Dash(Arbiter &arbiter)
     layout->addLayout(this->body.layout);
 
     connect(&this->rail.group, QOverload<int>::of(&QButtonGroup::buttonPressed), [this](int id){
+        Page *page = this->arbiter.layout().page(id);
+        // Second press on the button of the page already shown, within 350 ms: double tap.
+        this->rail.double_tapped = (id == this->rail.last_tap_id) &&
+                                   (page == this->arbiter.layout().curr_page) &&
+                                   this->rail.tap_timer.isValid() && !this->rail.tap_timer.hasExpired(350);
+        this->rail.last_tap_id = this->rail.double_tapped ? -1 : id;
+        this->rail.tap_timer.start();
+
         this->arbiter.set_curr_page(id);
         this->rail.timer.start();
+        if (this->rail.double_tapped)
+            emit this->arbiter.page_double_tapped(page);
     });
     connect(&this->rail.group, QOverload<int>::of(&QButtonGroup::buttonReleased), [this](int id){
-        if (this->rail.timer.hasExpired(1000))
+        if (!this->rail.double_tapped && this->rail.timer.hasExpired(1000))
             this->arbiter.set_fullscreen(true);
     });
     connect(&this->arbiter, &Arbiter::curr_page_changed, [this](Page *page){

@@ -162,6 +162,8 @@ dependencies=(
 "qtdeclarative5-dev"
 "libgstreamer-plugins-bad1.0-dev"
 "libdrm-dev"
+"libevdev-dev"         # gamepad input for the SNES emulator (AA split view)
+"libretro-snes9x"      # SNES core loaded by dash in the AA split view
 "libunwind-dev"
 "qml-module-qtmultimedia"
 "libqt5serialbus5-dev"

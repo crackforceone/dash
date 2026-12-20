@@ -30,6 +30,9 @@ class Dash : public QWidget {
     struct NavRail {
         QButtonGroup group;
         QElapsedTimer timer;
+        QElapsedTimer tap_timer;
+        int last_tap_id = -1;
+        bool double_tapped = false;
         QVBoxLayout *layout;
 
         NavRail();

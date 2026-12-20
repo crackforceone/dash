@@ -57,6 +57,7 @@ wait "$up"
 
 #include "app/config.hpp"
 #include "app/widgets/progress.hpp"
+#include "app/widgets/snes.hpp"
 #include "app/window.hpp"
 #include "DashLog.hpp"
 
@@ -95,6 +96,16 @@ OpenAutoWorker::OpenAutoWorker(std::function<void(bool)> callback, bool night_mo
     connect(&arbiter, &Arbiter::systemSuspending, this, &OpenAutoWorker::handleSuspendResume);
 }
 
+
+void OpenAutoWorker::restart_session()
+{
+    DASH_LOG(info) << "[OpenAutoWorker] Restarting Android Auto for the new projection size.";
+    this->app->restartSession();
+    // The phone does not come back by itself: ask it over the still open Bluetooth (RFCOMM) link,
+    // once the old session is gone and the listener waits again.
+    // The phone confirms the shutdown within ~30 ms and the listening socket stays open.
+    QTimer::singleShot(200, this, [this]() { this->service_factory.requestWirelessReconnect(); });
+}
 
 OpenAutoWorker::~OpenAutoWorker()
 {
@@ -459,6 +470,12 @@ OpenAutoFrame::OpenAutoFrame(QWidget *parent) : QWidget(parent)
     this->setAttribute(Qt::WA_AcceptTouchEvents);
 }
 
+void OpenAutoFrame::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    emit resized();
+}
+
 OpenAutoPage::Settings::Settings(Arbiter &arbiter, QWidget *parent)
     : QWidget(parent)
     , arbiter(arbiter)
@@ -808,13 +825,39 @@ void OpenAutoPage::init()
 {
     this->config = Config::get_instance();
 
-    this->frame = new OpenAutoFrame(this);
+    // Index 1 of the stack: the AA frame, with the emulator to its right in split view.
+    this->split = new QWidget(this);
+    this->frame = new OpenAutoFrame(this->split);
+    this->snes = new SnesWidget(this->split);
+    this->snes->setVisible(false);
 
     std::function<void(bool)> callback = [frame = this->frame](bool active) { frame->toggle(active); };
     this->worker = new OpenAutoWorker(callback, this->arbiter.theme().mode == Session::Theme::Dark, frame, this->arbiter);
 
+    connect(this->frame, &OpenAutoFrame::resized, this, [this]{ this->worker->update_size(); });
+    connect(&this->arbiter, &Arbiter::page_double_tapped, this, [this](Page *page){
+        if (page == this)
+            this->toggle_split();
+    });
+
     connect(this->frame, &OpenAutoFrame::toggle, [this](bool enable){
-        this->setCurrentIndex(enable ? 1 : 0);
+        const bool was_active = this->aa_active;
+        this->aa_active = enable;
+        // New session while in split view: it starts with the full-width layout, so give the
+        // phone the inset right away.
+        if (enable && !was_active && !this->restarting && this->split_target)
+            this->send_ui_inset();
+        if (this->restarting) {
+            // Toggle in progress: the frozen AA picture stays until the first new frame.
+            if (enable)
+                this->finish_restart();
+            else
+                this->setCurrentIndex(1);
+        }
+        else {
+            // In split view stay on the split, so the emulator keeps running while AA is away.
+            this->setCurrentIndex((enable || this->split_target) ? 1 : 0);
+        }
 
         if (Config::get_instance()->get_show_aa_connected()) {
             auto icon = this->button()->icon();
@@ -832,14 +875,121 @@ void OpenAutoPage::init()
     });
 
     this->addWidget(this->connect_msg());
-    this->addWidget(this->frame);
+    this->addWidget(this->split);
 }
 
 void OpenAutoPage::resizeEvent(QResizeEvent *event)
 {
-    QWidget::resizeEvent(event);
-    this->frame->resize(this->size());
+    QStackedWidget::resizeEvent(event);
+    this->layout_split();
+}
+
+void OpenAutoPage::layout_split()
+{
+    const QSize size = this->size();
+    // AA keeps the full height; in split view it gets the left 2/3, the emulator the rest.
+    // The emulator always sits on the right third and is only shown in split view. During a
+    // toggle it stays as it was (on top of the frame) until AA shows its new layout.
+    const int split_x = size.width() * 2 / 3;
+    this->split->resize(size);
+    this->frame->setGeometry(0, 0, this->split_target ? split_x : size.width(), size.height());
+    this->snes->setGeometry(split_x, 0, size.width() - split_x, size.height());
+    this->snes->raise();
+    // The frame's resize event triggers worker->update_size().
+}
+
+void OpenAutoPage::send_ui_inset()
+{
+    DASH_LOG(info) << "[OpenAutoPage] UI inset right: " << this->worker->ui_inset_right() << " px";
+    // Forced: a new session starts without insets, whatever was sent to the previous one.
+    this->worker->update_ui_inset(true);
+}
+
+void OpenAutoPage::finish_restart()
+{
+    if (!this->restarting)
+        return;
+    this->restarting = false;
+    DASH_LOG(info) << "[OpenAutoPage] Layout switched: " << (this->split_target ? "split view" : "full width");
+    this->snes->setVisible(this->split_target);
+    this->layout_split();
+    this->setCurrentIndex((this->aa_active || this->split_target) ? 1 : 0);
+    // After a restart the new session has the full-width layout: narrow it for split view.
+    if (this->aa_active && this->split_target && qgetenv("DASH_AA_RESIZE") == "restart")
+        this->send_ui_inset();
+}
+
+void OpenAutoPage::toggle_split()
+{
+    if (this->restarting) {
+        DASH_LOG(info) << "[OpenAutoPage] Toggle ignored: Android Auto is still restarting.";
+        return;
+    }
+
+    // Experiment: only send UpdateUiConfigRequest (0x8009) to the running session and leave dash's
+    // layout alone, to see on the full AA picture whether and how the phone reacts.
+    // DASH_UICONFIG_RIGHT / _LEFT / _TOP / _BOTTOM: insets in video pixels (default right 640 = 1/3 of 1920).
+    if (qgetenv("DASH_UICONFIG_EXPERIMENT") == "1" && this->aa_active) {
+        auto env_px = [](const char *name, uint32_t fallback) {
+            bool ok = false;
+            const uint32_t value = qgetenv(name).toUInt(&ok);
+            return ok ? value : fallback;
+        };
+        this->ui_config_inset = !this->ui_config_inset;
+        const uint32_t top = this->ui_config_inset ? env_px("DASH_UICONFIG_TOP", 0) : 0;
+        const uint32_t bottom = this->ui_config_inset ? env_px("DASH_UICONFIG_BOTTOM", 0) : 0;
+        const uint32_t left = this->ui_config_inset ? env_px("DASH_UICONFIG_LEFT", 0) : 0;
+        const uint32_t right = this->ui_config_inset ? env_px("DASH_UICONFIG_RIGHT", 640) : 0;
+        DASH_LOG(info) << "[OpenAutoPage] UI config experiment: " << (this->ui_config_inset ? "inset" : "no inset")
+                       << " t/b/l/r " << top << "/" << bottom << "/" << left << "/" << right;
+        this->worker->send_ui_config(top, bottom, left, right);
+        return;
+    }
+    this->split_target = !this->split_target;
+    DASH_LOG(info) << "[OpenAutoPage] " << (this->split_target ? "Split view (AA + SNES)" : "Full-width Android Auto");
+
+    if (!this->aa_active) {
+        // No phone: just show or leave the emulator. The margins apply at the next connect.
+        this->snes->setVisible(this->split_target);
+        this->layout_split();
+        this->setCurrentIndex(this->split_target ? 1 : 0);
+        return;
+    }
+
+    this->restarting = true;
+    const int id = ++this->restart_id;
+
+    if (qgetenv("DASH_AA_RESIZE") != "restart") {
+        // Live: the phone re-lays out its UI in the running session (UpdateUiConfig, 0x8009).
+        // Crop, video plane and emulator switch together once it confirmed (0x800A).
+        this->worker->defer_layout();
+        this->layout_split();
+        this->worker->update_size();  // sends the new UI inset (once, if it changed)
+        DASH_LOG(info) << "[OpenAutoPage] UI inset right: " << this->worker->ui_inset_right() << " px";
+        // The video output switches after 2 s without confirmation; this only guards the page.
+        QTimer::singleShot(3000, this, [this, id]{
+            if (id == this->restart_id)
+                this->finish_restart();
+        });
+        return;
+    }
+
+    // Restart (DASH_AA_RESIZE=restart): freeze the AA picture, resize the frame, reconnect; picture,
+    // crop, plane and emulator switch together with the new session's first frame.
+    this->worker->hold_video();
+    this->layout_split();
     this->worker->update_size();
+    this->worker->restart_session();
+    // If the phone ignored the request, reconnect Bluetooth: it then redoes the whole handshake.
+    QTimer::singleShot(10000, this, [this, id]{
+        if (this->restarting && id == this->restart_id && !this->aa_active)
+            this->worker->reconnect_bluetooth();
+    });
+    // Never stay stuck: switch the layout anyway if AA is not back (the video output gives up at 25 s).
+    QTimer::singleShot(26000, this, [this, id]{
+        if (id == this->restart_id)
+            this->finish_restart();
+    });
 }
 
 QWidget *OpenAutoPage::connect_msg()
