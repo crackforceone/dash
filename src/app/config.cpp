@@ -4,7 +4,8 @@
 #include "app/config.hpp"
 
 Config::Config()
-    : QObject(qApp),
+    // No parent: this is a function-local static, so qApp must not delete it on exit
+    : QObject(nullptr),
       openauto_config(std::make_shared<openauto::configuration::Configuration>()),
       openauto_button_codes(openauto_config->getButtonCodes()),
       settings()
