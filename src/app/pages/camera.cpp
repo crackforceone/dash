@@ -10,6 +10,7 @@
 
 #include "app/pages/camera.hpp"
 #include "app/kms_plane.hpp"
+#include "app/v4l2_find.hpp"
 
 /////////////////////////
 #include <fcntl.h>
@@ -809,7 +810,7 @@ void CameraPage::populate_local_cams()
     const QList<QCameraInfo> cameras = QCameraInfo::availableCameras();
     for (auto const &cam : cameras) {
         QString pretty_name = cam.description() + " at " + cam.deviceName();
-        if (cam.description() == "AFN_CAP: AFN_CAP"){
+        if (cam.description().contains(this->config->get_cam_local_match(), Qt::CaseInsensitive)){
         //if (cam.description() == "UGREEN Camera: UGREEN Camera"){
             this->local_cams.append(QPair<QString, QString>(pretty_name, cam.deviceName())); 
             this->config->set_cam_local_device(cam.deviceName()); 
@@ -968,7 +969,14 @@ void CameraPage::connect_local_stream()
         delete this->local_cam;
         this->local_cam = nullptr;
     }
-    const QString &local = this->config->get_cam_local_device();
+    // Look the camera up by name every time: its /dev/videoN changes when it's replugged.
+    const QString found = dash_find_camera(this->config->get_cam_local_match());
+    if (!found.isEmpty() && found != this->config->get_cam_local_device()) {
+        DASH_LOG(info) << "[CameraPage] Camera \"" << this->config->get_cam_local_match().toStdString()
+                       << "\" is now at " << found.toStdString();
+        this->config->set_cam_local_device(found);
+    }
+    const QString local = this->config->get_cam_local_device();
     if (!this->local_cam_available(local)) {
         this->status->setText("camera unavailable");
         return;

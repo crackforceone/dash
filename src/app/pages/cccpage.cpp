@@ -18,6 +18,7 @@
 
 #include "app/pages/cccpage.hpp"
 #include "app/kms_plane.hpp"
+#include "app/v4l2_find.hpp"
 
 CCCPage::CCCPage(Arbiter &arbiter, QWidget *parent)
     : QWidget(parent)
@@ -238,13 +239,13 @@ QWidget *CCCPage::local_cam_selector()
         this->local_index = (this->local_index - 1 + this->local_cams.size()) % this->local_cams.size();
         auto cam = this->local_cams.at(local_index);
         label->setText(cam.first);
-        this->config->set_cam_local_device(cam.second);
+        this->config->set_cam_ccc_device(cam.second);
     });
     connect(this, &CCCPage::next_cam, [this, label]{
         this->local_index = (this->local_index + 1) % this->local_cams.size();
         auto cam = this->local_cams.at(this->local_index);
         label->setText(cam.first);
-        this->config->set_cam_local_device(cam.second);
+        this->config->set_cam_ccc_device(cam.second);
     });
 
 
@@ -301,7 +302,7 @@ void CCCPage::populate_local_cams()
     for (auto const &cam : cameras) {
         QString pretty_name = cam.description() + " at " + cam.deviceName();
         //if (cam.description() == "UGREEN Camera: UGREEN Camera"){ //orig
-        if (cam.description() == "ESP UVC Device: UVC CAM1"){
+        if (cam.description().contains(this->config->get_cam_ccc_match(), Qt::CaseInsensitive)){
             this->local_cams.append(QPair<QString, QString>(pretty_name, cam.deviceName())); 
             this->config->set_cam_ccc_device(cam.deviceName()); 
         }
@@ -379,7 +380,14 @@ void CCCPage::connect_local_stream()
 
     //DASH_LOG(info) << "populate " << this->local_cam;
 
-    const QString &local = this->config->get_cam_ccc_device();
+    // Look the camera up by name every time: its /dev/videoN changes when it's replugged.
+    const QString found = dash_find_camera(this->config->get_cam_ccc_match());
+    if (!found.isEmpty() && found != this->config->get_cam_ccc_device()) {
+        DASH_LOG(info) << "[CCCPage] Camera \"" << this->config->get_cam_ccc_match().toStdString()
+                       << "\" is now at " << found.toStdString();
+        this->config->set_cam_ccc_device(found);
+    }
+    const QString local = this->config->get_cam_ccc_device();
     if (!this->local_cam_available(local)) {
         this->status->setText("camera unavailable");
         return;

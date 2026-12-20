@@ -115,7 +115,22 @@ class Config : public QObject {
         this->settings.setValue("Pages/Camera/local_device", this->cam_local_device);
     }
 
-        inline const QString& get_cam_ccc_device() { return this->cam_ccc_device; }
+    // Name (case-insensitive substring of the V4L2 / QCameraInfo name) of the camera each page
+    // uses. The /dev/videoN path is looked up from it on every connect, see v4l2_find.hpp.
+    inline const QString& get_cam_local_match() { return this->cam_local_match; }
+    inline void set_cam_local_match(QString match)
+    {
+        this->cam_local_match = match;
+        this->settings.setValue("Pages/Camera/local_match", this->cam_local_match);
+    }
+    inline const QString& get_cam_ccc_match() { return this->cam_ccc_match; }
+    inline void set_cam_ccc_match(QString match)
+    {
+        this->cam_ccc_match = match;
+        this->settings.setValue("Pages/Camera/ccc_match", this->cam_ccc_match);
+    }
+
+    inline const QString& get_cam_ccc_device() { return this->cam_ccc_device; }
     inline void set_cam_ccc_device(QString ccc_device)
     {
         this->cam_ccc_device = ccc_device;
@@ -216,6 +231,8 @@ class Config : public QObject {
     QString cam_network_url;
     QString cam_local_device;
     QString cam_ccc_device;
+    QString cam_local_match;
+    QString cam_ccc_match;
     bool cam_is_network;
     QVideoFrame::PixelFormat cam_local_format_override;
     bool cam_autoconnect;
