@@ -227,10 +227,19 @@ void CameraPage::init_gstreamer_pipeline(std::string desc, bool sync)
 
     DASH_LOG(info) << "[CameraPage] Created GStreamer Pipeline of `" << pipeline << "`";
     vidPipeline_ = gst_parse_launch(pipeline.c_str(), &error);
-    if (!vidPipeline_) {
+    // gst_parse_launch can return a half-built pipeline together with an error (e.g. a missing
+    // element such as v4l2src or rsvgoverlay): treat any error as a failure.
+    if (error != nullptr || !vidPipeline_) {
         DASH_LOG(error) << "[CameraPage] gst_parse_launch failed: "
                         << (error ? error->message : "unknown error");
+        if (this->status != nullptr)
+            this->status->setText(QString("Camera pipeline failed: %1")
+                                      .arg(error ? error->message : "unknown error"));
         if (error) g_error_free(error);
+        if (vidPipeline_ != nullptr) {
+            gst_object_unref(vidPipeline_);
+            vidPipeline_ = nullptr;
+        }
         gst_object_unref(kmssink);
         return;
     }
@@ -964,6 +973,10 @@ void CameraPage::disconnect_stream()
 
 void CameraPage::connect_local_stream()
 {
+    // A pipeline from an earlier connect would keep the camera and the video plane busy.
+    if (vidPipeline_ != nullptr)
+        this->disconnect_stream();
+
     this->videoContainer_ = this->local_video_widget;
     if (this->local_cam != nullptr) {
         delete this->local_cam;
@@ -1002,9 +1015,18 @@ void CameraPage::connect_local_stream()
     //int height = 840;
 
     DASH_LOG(info) << "[CameraPage] Creating GStreamer pipeline with " << this->config->get_cam_local_device().toStdString();
+    // Size from QCamera's list, if it has one (it needs Qt's camerabin, which the image
+    // doesn't have): otherwise let the camera pick its size instead of asking for -1x-1.
+    std::string jpegCaps = "image/jpeg";
+    if (res.isValid())
+        jpegCaps += ",width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height());
+    // MJPEG straight to NV12: mppjpegdec converts 4:2:2 webcam JPEGs to NV12 itself (MPP
+    // post-processing, no RGA needed). The Raspberry Pi version re-encoded to H.264 and decoded
+    // again (mpph264enc ! h264parse ! mppvideodec), which only added latency and load. The raw
+    // video/x-raw alternative is gone too: mppjpegdec can't take it anyway.
     std::string pipeline = "v4l2src device=" + this->config->get_cam_local_device().toStdString() +
-                            " ! capsfilter caps=\"video/x-raw,width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height()) + ";image/jpeg,width=" + std::to_string(res.width()) + ",height=" + std::to_string(res.height()) + "\"" +
-                            " ! mppjpegdec ! mpph264enc ! h264parse ! mppvideodec format=NV12";
+                            " ! " + jpegCaps +
+                            " ! mppjpegdec format=NV12";
                             //" ! rsvgoverlay location=/tmp/dash_camera_overlay.svg" +    
                             //" ! capsfilter  name=mycapsfilter";
     //" ! kmssink plane-id=79 skip-vsync=true" +
@@ -1014,6 +1036,8 @@ void CameraPage::connect_local_stream()
      //std::to_string(width) + ", " +
      //std::to_string(height) + ">\"";
     init_gstreamer_pipeline(pipeline);
+    if (vidPipeline_ == nullptr)
+        return;  // error already logged and shown in the status line
     //emit the connected signal before we resize anything, so that videoContainer has had time to resize to the proper dimensions
     emit connected_local();
     if (videoContainer_ == nullptr) {

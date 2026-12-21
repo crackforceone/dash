@@ -107,7 +107,7 @@ class CCCPage : public QWidget, public Page {
     void showEvent(QShowEvent *event);
 
     QQuickWidget *videoWidget_;
-    GstElement *vidPipeline_;
+    GstElement *vidPipeline_ = nullptr;
     GstAppSrc *vidSrc_;
     QWidget *videoContainer_;
 

@@ -212,7 +212,7 @@ class CameraPage : public QWidget, public Page {
     QQuickWidget *videoWidget_;
     GstElement *overlayElement_ = nullptr;  // static background overlay (never updated)
     GstElement *guideElement_ = nullptr;    // dynamic guide-lines overlay (updated per angle)
-    GstElement *vidPipeline_;
+    GstElement *vidPipeline_ = nullptr;
     GstAppSrc *vidSrc_;
     QWidget *videoContainer_;
 

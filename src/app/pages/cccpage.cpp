@@ -95,6 +95,22 @@ void CCCPage::init_gstreamer_pipeline(std::string desc, bool sync)
     std::string pipeline = desc;
     DASH_LOG(info) << "[CCCPage] Created GStreamer Pipeline of `" << pipeline << "`";
     vidPipeline_ = gst_parse_launch(pipeline.c_str(), &error);
+    // gst_parse_launch can return a half-built pipeline together with an error (e.g. a missing
+    // element such as v4l2src): treat any error as a failure, or the page just stays empty.
+    if (error != nullptr || vidPipeline_ == nullptr) {
+        DASH_LOG(error) << "[CCCPage] gst_parse_launch failed: "
+                        << (error ? error->message : "unknown error");
+        if (this->status != nullptr)
+            this->status->setText(QString("Camera pipeline failed: %1")
+                                      .arg(error ? error->message : "unknown error"));
+        if (error)
+            g_error_free(error);
+        if (vidPipeline_ != nullptr) {
+            gst_object_unref(vidPipeline_);
+            vidPipeline_ = nullptr;
+        }
+        return;
+    }
     GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(vidPipeline_));
     gst_bus_add_watch(bus, (GstBusFunc)&CCCPage::busCallback, this);
     gst_object_unref(bus);
@@ -359,8 +375,13 @@ void CCCPage::disconnect_stream()
     //GstElement *capsFilter = gst_bin_get_by_name(GST_BIN(vidPipeline_), "mycapsfilter");
     //GstPad *convertPad = gst_element_get_static_pad(capsFilter, "sink");
     //gst_pad_add_probe(convertPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, &CCCPage::convertProbe, this, nullptr);
-    gst_element_set_state(vidPipeline_, GST_STATE_NULL);
-    g_object_unref(vidPipeline_);
+    // Nothing to tear down when the last connect didn't build a pipeline (camera unavailable,
+    // pipeline error). Unreffing the old pointer again here crashed dash (SIGSEGV).
+    if (vidPipeline_ != nullptr) {
+        gst_element_set_state(vidPipeline_, GST_STATE_NULL);
+        gst_object_unref(vidPipeline_);
+        vidPipeline_ = nullptr;
+    }
     if (this->config->get_cam_autoconnect()) {
         qDebug() << "Camera disconnected. Auto reconnect in" << this->config->get_cam_autoconnect_time_secs() << "seconds";
         this->reconnect_message = this->status->text() + " - reconnecting in %1 ";
@@ -372,6 +393,10 @@ void CCCPage::disconnect_stream()
 
 void CCCPage::connect_local_stream()
 {
+    // A pipeline from an earlier connect would keep the camera and the video plane busy.
+    if (vidPipeline_ != nullptr)
+        this->disconnect_stream();
+
     this->videoContainer_ = this->local_video_widget;
     if (this->local_cam != nullptr) {
         delete this->local_cam;
@@ -426,7 +451,11 @@ void CCCPage::connect_local_stream()
                            // No fixed framerate: take whatever the camera offers. A hard-coded
                            // 15/1 fails with not-negotiated on firmware that only does 30/1.
                            ",height=" + std::to_string(res.height()) +
-                           " ! mppjpegdec ! mpph264enc ! h264parse ! mppvideodec format=NV12" +
+                           // MJPEG straight to NV12: mppjpegdec converts 4:2:2 webcam JPEGs to
+                           // NV12 itself (MPP post-processing, no RGA needed). The Raspberry Pi
+                           // version re-encoded to H.264 and decoded again (mpph264enc !
+                           // h264parse ! mppvideodec), which only added latency and load.
+                           " ! mppjpegdec format=NV12" +
                            " ! kmssink plane-id=" + std::to_string(planeId) +
                            " bus-id=display-subsystem skip-vsync=true" +
                            " render-rectangle=\"<" +
@@ -436,6 +465,8 @@ void CCCPage::connect_local_stream()
                             std::to_string(height) + ">\"";
 
     init_gstreamer_pipeline(pipeline);
+    if (vidPipeline_ == nullptr)
+        return;  // error already logged and shown in the status line
     //emit the connected signal before we resize anything, so that videoContainer has had time to resize to the proper dimensions
     emit connected_local();
     if (videoContainer_ == nullptr) {
