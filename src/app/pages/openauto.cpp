@@ -6,6 +6,10 @@
 #include <QFile>
 #include <QProcess>
 
+#include <chrono>
+#include <future>
+#include <memory>
+
 #include "openauto/ResumeTiming.hpp"
 
 namespace
@@ -109,9 +113,30 @@ void OpenAutoWorker::restart_session()
 
 OpenAutoWorker::~OpenAutoWorker()
 {
-    std::for_each(this->thread_pool.begin(), this->thread_pool.end(),
-                  std::bind(&std::thread::join, std::placeholders::_1));
+    // Nothing stopped the worker threads before: io_service.run() never returns while `work`
+    // exists, and the USB thread loops until the io_service is stopped. The joins below then
+    // blocked forever, so on exit dash hung here with the Android Auto session (and its audio)
+    // still running, and systemd never saw it end and never restarted it.
+    DASH_LOG(info) << "[OpenAutoWorker] Shutting down Android Auto.";
+    if (this->app != nullptr)
+        this->app->stop();
+    // App::stop() runs on the io_service (its strand): give it a moment to end the session
+    // before the io_service stops. Shared, because the handler can run after the wait timed out.
+    auto drained = std::make_shared<std::promise<void>>();
+    std::future<void> drained_future = drained->get_future();
+    this->io_service.post([drained] { drained->set_value(); });
+    drained_future.wait_for(std::chrono::milliseconds(500));
+
+    this->io_service.stop();
+    // The USB thread waits in libusb_handle_events_timeout_completed() for up to 180 s: wake it,
+    // it then sees the stopped io_service and returns.
+    libusb_interrupt_event_handler(this->usb_context);
+    for (auto &thread : this->thread_pool) {
+        if (thread.joinable())
+            thread.join();
+    }
     libusb_exit(this->usb_context);
+    DASH_LOG(info) << "[OpenAutoWorker] Android Auto stopped.";
 }
 
 void OpenAutoWorker::create_usb_workers()

@@ -3,6 +3,10 @@
 #include <QWindow>
 
 #include <gst/gst.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <thread>
 
 #include "app/window.hpp"
 #include "app/action.hpp"
@@ -56,5 +60,15 @@ int main(int argc, char *argv[])
     window.show();
     splash.finish(&window);
 
-    return dash.exec();
+    int ret = dash.exec();
+    // Safety net for exit: if tearing down the pages hangs (a thread that doesn't stop), end the
+    // process anyway after 5 s. Otherwise dash would linger without a window, audio could keep
+    // playing, and systemd (Restart=always) would never restart it.
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        DASH_LOG(warning) << "[dash] Shutdown hung for 5 s, exiting anyway.";
+        _exit(0);
+    }).detach();
+    DASH_LOG(info) << "[dash] Exiting.";
+    return ret;
 }
